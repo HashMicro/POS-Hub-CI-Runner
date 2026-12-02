@@ -577,6 +577,7 @@ if [ "$PLATFORM" = "ios" ]; then
   xcode-project use-profiles --project "ios/Runner.xcodeproj"
 
   setup_fvm_flutter "$APP_DIR"
+  fvm flutter precache --ios
   fvm flutter pub get
   (cd ios && pod install --repo-update)
 
@@ -613,6 +614,7 @@ if [ "$PLATFORM" = "macos" ]; then
 
   setup_fvm_flutter "$APP_DIR"
   fvm flutter config --enable-macos-desktop
+  fvm flutter precache --macos
   fvm flutter pub get
   align_macos_deployment_target
   (cd macos && pod install --repo-update)
