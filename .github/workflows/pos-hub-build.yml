@@ -309,8 +309,11 @@ jobs:
         if: runner.os == 'macOS'
         shell: bash
         run: |
-          python3 -m pip install --upgrade pip
-          python3 -m pip install --upgrade codemagic-cli-tools cryptography
+          VENV_DIR="$RUNNER_TEMP/poshub-venv"
+          python3 -m venv "$VENV_DIR"
+          "$VENV_DIR/bin/pip" install --upgrade pip
+          "$VENV_DIR/bin/pip" install --upgrade codemagic-cli-tools cryptography
+          echo "$VENV_DIR/bin" >> "$GITHUB_PATH"
 
       - name: Cache FVM, Pub, Gradle & CocoaPods
         uses: actions/cache@v4
