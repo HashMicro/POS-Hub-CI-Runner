@@ -297,8 +297,13 @@ if [ -n "${POSHUB_GIT_CLONE_TOKEN:-}" ]; then
   CLONE_B64=$(printf '%s:%s' "$CLONE_USER" "$POSHUB_GIT_CLONE_TOKEN" | base64 | tr -d '\n')
   echo "::add-mask::$POSHUB_GIT_CLONE_TOKEN"
   echo "::add-mask::$CLONE_B64"
+  REPO_ORIGIN=$(python3 -c 'import os, urllib.parse; u = urllib.parse.urlparse(os.environ["POSHUB_REPO_URL"]); print(f"{u.scheme}://{u.netloc}/") if u.scheme and u.netloc else print("")')
   export GIT_CONFIG_COUNT=1
-  export GIT_CONFIG_KEY_0="http.extraheader"
+  if [ -n "$REPO_ORIGIN" ]; then
+    export GIT_CONFIG_KEY_0="http.${REPO_ORIGIN}.extraheader"
+  else
+    export GIT_CONFIG_KEY_0="http.extraheader"
+  fi
   export GIT_CONFIG_VALUE_0="Authorization: Basic $CLONE_B64"
 fi
 
