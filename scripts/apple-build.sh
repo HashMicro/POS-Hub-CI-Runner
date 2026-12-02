@@ -1,0 +1,723 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# POS Hub -> GitHub Actions macOS Runner Build Script (iOS & macOS)
+# Supports:
+#   - HMX POS (Flutter) -> iOS (.ipa -> TestFlight)
+#   - HMX POS (Flutter) -> macOS (.dmg -> POS Hub, or .pkg -> Mac App Store / TestFlight)
+#   - Capacitor (pos-capacitor) -> iOS (.ipa -> TestFlight)
+
+require_env() {
+  local name="$1"
+  local val="${!name:-}"
+  if [ -z "${val// }" ]; then
+    echo "Error: required environment variable '$name' is missing or empty." >&2
+    exit 1
+  fi
+}
+
+post_callback() {
+  local status="$1"
+  local message="$2"
+  local version="${3:-${BUILT_VERSION:-}}"
+  local commit="${4:-${BUILT_COMMIT_SHA:-}}"
+  local store_url="${5:-}"
+
+  if [ -z "${POS_HUB_CALLBACK_URL:-}" ] || [ -z "${POS_HUB_CALLBACK_TOKEN:-}" ]; then
+    return 0
+  fi
+
+  local run_url=""
+  if [ -n "${GITHUB_SERVER_URL:-}" ] && [ -n "${GITHUB_REPOSITORY:-}" ] && [ -n "${GITHUB_RUN_ID:-}" ]; then
+    run_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+  fi
+
+  python3 - "$status" "$message" "$version" "$commit" "$run_url" "$store_url" <<'PY' > /tmp/pos_hub_apple_cb.json
+import json, sys
+status, message, version, commit, build_url, store_url = sys.argv[1:7]
+payload = {
+    "status": status,
+    "message": message,
+}
+if version:
+    payload["version"] = version
+if commit:
+    payload["commit"] = commit
+if build_url:
+    payload["build_url"] = build_url
+if store_url:
+    payload["store_url"] = store_url
+json.dump(payload, sys.stdout)
+PY
+
+  curl -sS --max-time 20 --retry 2 --retry-delay 3 -X POST "$POS_HUB_CALLBACK_URL" \
+    -H "Authorization: Bearer $POS_HUB_CALLBACK_TOKEN" \
+    -H "X-POS-Hub-Callback-Token: $POS_HUB_CALLBACK_TOKEN" \
+    -H "Content-Type: application/json" \
+    --data-binary @/tmp/pos_hub_apple_cb.json >/dev/null || true
+}
+
+normalize_apple_credentials() {
+  if [ -n "${APP_STORE_CONNECT_PRIVATE_KEY:-}" ] || [ -n "${APP_STORE_CONNECT_KEY_IDENTIFIER:-}" ]; then
+    python3 - <<'PY'
+import os
+from pathlib import Path
+from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    NoEncryption,
+    PrivateFormat,
+    load_pem_private_key,
+)
+
+raw = os.environ.get("APP_STORE_CONNECT_PRIVATE_KEY", "").strip()
+key_id = os.environ.get("APP_STORE_CONNECT_KEY_IDENTIFIER", "").strip()
+
+if raw.startswith("@file:"):
+    raw = Path(os.path.expandvars(raw[6:])).expanduser().read_text()
+elif raw.startswith("@env:"):
+    raw = os.environ.get(raw[5:], "").strip()
+elif raw and not raw.startswith("-----BEGIN") and Path(raw).expanduser().is_file():
+    raw = Path(raw).expanduser().read_text()
+
+if not raw and key_id:
+    for d in ("./private_keys", "~/private_keys", "~/.private_keys", "~/.appstoreconnect/private_keys"):
+        p = Path(d).expanduser() / f"AuthKey_{key_id}.p8"
+        if p.is_file():
+            raw = p.read_text()
+            break
+
+if raw:
+    raw = raw.replace("\\n", "\n").strip()
+    if "-----BEGIN PRIVATE KEY-----" in raw and "\n" not in raw:
+        body = (
+            raw.replace("-----BEGIN PRIVATE KEY-----", "")
+            .replace("-----END PRIVATE KEY-----", "")
+            .replace(" ", "")
+        )
+        lines = "\n".join(body[i : i + 64] for i in range(0, len(body), 64))
+        raw = f"-----BEGIN PRIVATE KEY-----\n{lines}\n-----END PRIVATE KEY-----\n"
+    key_obj = load_pem_private_key(raw.encode(), password=None)
+    pem_bytes = key_obj.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption())
+    out_path = Path("/tmp/asc_api_key.p8")
+    out_path.write_bytes(pem_bytes)
+    out_path.chmod(0o600)
+PY
+    if [ -f /tmp/asc_api_key.p8 ]; then
+      export APP_STORE_CONNECT_PRIVATE_KEY="@file:/tmp/asc_api_key.p8"
+    fi
+  fi
+
+  if [ -n "${CERTIFICATE_PRIVATE_KEY:-}" ]; then
+    CERTIFICATE_PRIVATE_KEY=$(python3 - <<'PY'
+import os
+raw = os.environ.get("CERTIFICATE_PRIVATE_KEY", "").replace("\\n", "\n").strip()
+if "-----BEGIN" in raw and "\n" not in raw:
+    import re
+    m = re.match(r"^(-----BEGIN [^-]+-----)(.+)(-----END [^-]+-----)$", raw)
+    if m:
+        body = m.group(2).replace(" ", "")
+        lines = "\n".join(body[i : i + 64] for i in range(0, len(body), 64))
+        raw = f"{m.group(1)}\n{lines}\n{m.group(3)}"
+print(raw)
+PY
+)
+    export CERTIFICATE_PRIVATE_KEY
+    echo "::add-mask::$CERTIFICATE_PRIVATE_KEY"
+  fi
+}
+
+prune_duplicate_certificates() {
+  python3 - <<'PY'
+import hashlib, plistlib, subprocess
+from pathlib import Path
+from cryptography.hazmat.primitives.serialization import Encoding, pkcs12
+
+prof_dir = Path.home() / "Library" / "MobileDevice" / "Provisioning Profiles"
+cert_dir = Path.home() / "Library" / "Developer" / "Xcode" / "UserData" / "Certificates"
+
+allowed_sha256 = set()
+if prof_dir.is_dir():
+    for prof in list(prof_dir.glob("*.mobileprovision")) + list(prof_dir.glob("*.provisionprofile")):
+        try:
+            xml_bytes = subprocess.check_output(["security", "cms", "-D", "-i", str(prof)])
+            plist = plistlib.loads(xml_bytes)
+            for cert_der in plist.get("DeveloperCertificates", []):
+                allowed_sha256.add(hashlib.sha256(bytes(cert_der)).hexdigest())
+        except Exception as exc:
+            print(f"Warning: could not inspect profile {prof.name}: {exc}")
+
+if allowed_sha256 and cert_dir.is_dir():
+    matched, unmatched = [], []
+    for p12_path in sorted(cert_dir.glob("*.p12")):
+        try:
+            raw = p12_path.read_bytes()
+            cert = None
+            for pwd in (None, b""):
+                try:
+                    _, cert, _ = pkcs12.load_key_and_certificates(raw, pwd)
+                    break
+                except Exception:
+                    continue
+            if cert is None:
+                continue
+            digest = hashlib.sha256(cert.public_bytes(Encoding.DER)).hexdigest()
+            if digest in allowed_sha256:
+                matched.append((p12_path, digest))
+            else:
+                unmatched.append((p12_path, digest))
+        except Exception as exc:
+            print(f"Warning: could not inspect {p12_path.name}: {exc}")
+
+    if matched and unmatched:
+        for p12_path, digest in unmatched:
+            print(f"Removing duplicate certificate {p12_path.name} ({digest[:12]}) not included in provisioning profile")
+            p12_path.unlink(missing_ok=True)
+PY
+}
+
+setup_fvm_flutter() {
+  local app_dir="$1"
+  cd "$app_dir"
+  if [ -f ".fvmrc" ] || [ -f ".fvm/fvm_config.json" ]; then
+    fvm install
+  else
+    echo "No .fvmrc found; installing stable Flutter via FVM..."
+    fvm install stable
+    fvm use stable --force
+  fi
+}
+
+require_env POSHUB_WORK_DIR
+require_env POSHUB_ARTIFACT_DIR
+require_env POSHUB_PLATFORM
+require_env POSHUB_APP_TYPE
+require_env POSHUB_REPO_URL
+require_env POSHUB_BUILD_BRANCH
+
+PLATFORM=$(echo "$POSHUB_PLATFORM" | tr '[:upper:]' '[:lower:]' | xargs)
+APP_TYPE=$(echo "$POSHUB_APP_TYPE" | tr '[:upper:]' '[:lower:]' | xargs)
+DIST_TARGET=$(echo "${POS_HUB_DISTRIBUTION_TARGET:-pos_hub}" | tr '[:upper:]' '[:lower:]' | xargs)
+if [ "$PLATFORM" = "ios" ]; then
+  DIST_TARGET="app_store"
+fi
+
+BUNDLE_ID="${BUNDLE_ID:-${POSHUB_PACKAGE_NAME:-}}"
+if [ -z "${BUNDLE_ID// }" ]; then
+  echo "Error: BUNDLE_ID (or POSHUB_PACKAGE_NAME) is required for iOS/macOS builds." >&2
+  exit 1
+fi
+APP_NAME="${APP_NAME:-${POSHUB_APP_NAME:-POS}}"
+CLIENT_SLUG="${CLIENT_SLUG:-pos}"
+
+normalize_apple_credentials
+
+SOURCE_DIR="$POSHUB_WORK_DIR/source"
+rm -rf "$SOURCE_DIR" "$POSHUB_ARTIFACT_DIR"
+mkdir -p "$SOURCE_DIR" "$POSHUB_ARTIFACT_DIR"
+
+export GCM_INTERACTIVE=Never
+export GIT_OPTIONAL_LOCKS=0
+if [ -n "${POSHUB_GIT_CLONE_TOKEN:-}" ]; then
+  CLONE_USER="${POSHUB_GIT_CLONE_USERNAME:-oauth2}"
+  [ -z "$CLONE_USER" ] && CLONE_USER="oauth2"
+  CLONE_B64=$(printf '%s:%s' "$CLONE_USER" "$POSHUB_GIT_CLONE_TOKEN" | base64 | tr -d '\n')
+  echo "::add-mask::$POSHUB_GIT_CLONE_TOKEN"
+  echo "::add-mask::$CLONE_B64"
+  export GIT_CONFIG_COUNT=1
+  export GIT_CONFIG_KEY_0="http.extraheader"
+  export GIT_CONFIG_VALUE_0="Authorization: Basic $CLONE_B64"
+fi
+
+echo "Cloning $POSHUB_REPO_URL branch $POSHUB_BUILD_BRANCH into $SOURCE_DIR..."
+git clone --depth 1 --branch "$POSHUB_BUILD_BRANCH" "$POSHUB_REPO_URL" "$SOURCE_DIR"
+
+if [ -n "${POSHUB_RELEASE_TO_COMMIT:-}" ]; then
+  git -C "$SOURCE_DIR" fetch --depth 200 origin "$POSHUB_BUILD_BRANCH" || git -C "$SOURCE_DIR" fetch --unshallow origin
+  git -C "$SOURCE_DIR" checkout --detach "$POSHUB_RELEASE_TO_COMMIT"
+fi
+
+BUILT_COMMIT_SHA=$(git -C "$SOURCE_DIR" rev-parse HEAD)
+export BUILT_COMMIT_SHA
+if [ -n "${GITHUB_ENV:-}" ]; then
+  echo "BUILT_COMMIT_SHA=$BUILT_COMMIT_SHA" >> "$GITHUB_ENV"
+fi
+
+APP_DIR_REL="${POSHUB_APP_DIR:-}"
+if [ -z "$APP_DIR_REL" ]; then
+  if [ "$APP_TYPE" = "hmx" ]; then
+    APP_DIR_REL="apps/pos"
+  elif [ "$APP_TYPE" = "pos_logger" ]; then
+    APP_DIR_REL="pos_cache"
+  fi
+fi
+APP_DIR="$SOURCE_DIR"
+if [ -n "$APP_DIR_REL" ]; then
+  APP_DIR="$SOURCE_DIR/$APP_DIR_REL"
+fi
+if [ ! -d "$APP_DIR" ]; then
+  echo "Error: app directory not found: $APP_DIR" >&2
+  exit 1
+fi
+cd "$APP_DIR"
+
+# Download and extract generated icon assets if auto-patch is enabled
+if [ "${POSHUB_ICON_AUTO_PATCH:-false}" = "true" ] && [ -n "${POSHUB_ICON_ZIP_URL:-}" ] && [ -n "${POS_HUB_CALLBACK_TOKEN:-}" ]; then
+  echo "Downloading client icon assets from POS Hub..."
+  if curl -fsSL \
+    -H "Authorization: Bearer $POS_HUB_CALLBACK_TOKEN" \
+    -H "X-POS-Hub-Callback-Token: $POS_HUB_CALLBACK_TOKEN" \
+    "$POSHUB_ICON_ZIP_URL" -o /tmp/poshub_icon.zip; then
+    unzip -oq /tmp/poshub_icon.zip -d "$APP_DIR"
+    rm -f /tmp/poshub_icon.zip
+  else
+    echo "Warning: could not download icon.zip from $POSHUB_ICON_ZIP_URL; using branch icons."
+  fi
+fi
+
+# Resolve marketing version and optional explicit build number
+RAW_VERSION="${POSHUB_TARGET_VERSION:-}"
+if [ -z "$RAW_VERSION" ]; then
+  if [ "$APP_TYPE" = "capacitor" ]; then
+    RAW_VERSION=$(python3 - <<'PY'
+import json
+from pathlib import Path
+pkg = json.loads(Path("package.json").read_text())
+ver = str(pkg.get("version", "")).strip()
+if not ver:
+    raise SystemExit("version not found in package.json")
+if "+" not in ver:
+    gradle = Path("android/app/build.gradle")
+    if gradle.is_file():
+        import re
+        m = re.search(r"versionCode\s*=?\s*(\d+)", gradle.read_text())
+        if m and int(m.group(1)) > 1:
+            ver = f"{ver}+{m.group(1)}"
+print(ver)
+PY
+)
+  else
+    RAW_VERSION=$(python3 - <<'PY'
+from pathlib import Path
+for line in Path("pubspec.yaml").read_text().splitlines():
+    line = line.strip()
+    if line.startswith("version:"):
+        print(line.split(":", 1)[1].strip().strip("'\""))
+        raise SystemExit(0)
+raise SystemExit("version not found in pubspec.yaml")
+PY
+)
+  fi
+fi
+
+eval "$(python3 - "$RAW_VERSION" <<'PY'
+import re, sys
+raw = sys.argv[1].strip().strip("'\"")
+match = re.match(r"^([0-9]+\.[0-9]+\.[0-9]+)(?:([+.])([0-9]+))?$", raw)
+if not match:
+    raise SystemExit(f"version {raw!r} must be MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH+BUILD")
+print(f"APP_VERSION_NAME={match.group(1)}")
+if match.group(3):
+    print(f"APP_VERSION_CODE={match.group(3)}")
+else:
+    print("APP_VERSION_CODE=")
+PY
+)"
+
+LATEST=0
+if [ -n "${APP_STORE_APP_ID:-}" ] && [ -n "${APP_STORE_CONNECT_ISSUER_ID:-}" ] && [ -n "${APP_STORE_CONNECT_KEY_IDENTIFIER:-}" ]; then
+  if [ "$PLATFORM" = "macos" ]; then
+    LATEST=$(app-store-connect get-latest-app-store-build-number "$APP_STORE_APP_ID" --platform MAC_OS 2>/dev/null || echo 0)
+  else
+    LATEST=$(app-store-connect get-latest-app-store-build-number "$APP_STORE_APP_ID" 2>/dev/null || echo 0)
+  fi
+fi
+[[ "$LATEST" =~ ^[0-9]+$ ]] || LATEST=0
+
+if [ -n "${APP_VERSION_CODE:-}" ]; then
+  BUILD_NUMBER="$APP_VERSION_CODE"
+  if { [ "$PLATFORM" = "ios" ] || [ "$DIST_TARGET" = "app_store" ]; } && [ "$BUILD_NUMBER" -le "$LATEST" ]; then
+    ERR_MSG="App Store Connect already has build number $BUILD_NUMBER for $APP_VERSION_NAME (latest is $LATEST); bump pubspec.yaml/package.json or set Target Version to a higher build number."
+    echo "$ERR_MSG" >&2
+    post_callback "failed" "$ERR_MSG" "${APP_VERSION_NAME}+${BUILD_NUMBER}" "$BUILT_COMMIT_SHA"
+    exit 1
+  fi
+else
+  if [ "$PLATFORM" = "ios" ] || [ "$DIST_TARGET" = "app_store" ]; then
+    BUILD_NUMBER=$((LATEST + 1))
+  else
+    BUILD_NUMBER=1
+  fi
+fi
+
+BUILT_VERSION="${APP_VERSION_NAME}+${BUILD_NUMBER}"
+export APP_VERSION_NAME BUILD_NUMBER BUILT_VERSION
+printf '%s' "$BUILT_VERSION" > "$POSHUB_ARTIFACT_DIR/version.txt"
+if [ -n "${GITHUB_ENV:-}" ]; then
+  echo "BUILT_VERSION=$BUILT_VERSION" >> "$GITHUB_ENV"
+fi
+
+echo "Resolved version: $BUILT_VERSION (App Store latest build: $LATEST, target: $DIST_TARGET)"
+post_callback "building" "GitHub Actions macOS build started for v$BUILT_VERSION" "$BUILT_VERSION" "$BUILT_COMMIT_SHA"
+
+# ---------------------------------------------------------------------------
+# Capacitor iOS Flow
+# ---------------------------------------------------------------------------
+if [ "$APP_TYPE" = "capacitor" ]; then
+  if [ "$PLATFORM" != "ios" ]; then
+    echo "Error: Capacitor only supports iOS on macOS runners (requested: $PLATFORM)." >&2
+    exit 1
+  fi
+  require_env APP_STORE_CONNECT_ISSUER_ID
+  require_env APP_STORE_CONNECT_KEY_IDENTIFIER
+  require_env APP_STORE_CONNECT_PRIVATE_KEY
+  require_env CERTIFICATE_PRIVATE_KEY
+
+  # Patch package.json, capacitor.config.json, www/poshub-config.js, and iOS project files
+  python3 - "$APP_VERSION_NAME" "$BUILD_NUMBER" "$BUILT_VERSION" "$BUNDLE_ID" "$APP_NAME" <<'PY'
+import json, os, re, sys
+from pathlib import Path
+
+ver_name, build_num, ver_full, bundle_id, app_name = sys.argv[1:6]
+base_url = os.environ.get("POSHUB_BASE_URL", "").strip()
+database = os.environ.get("POSHUB_DATABASE", "").strip()
+token = os.environ.get("POSHUB_TOKEN", "").strip()
+client_name = os.environ.get("POSHUB_CLIENT_NAME", "POS").strip()
+
+pkg_path = Path("package.json")
+if pkg_path.is_file():
+    pkg = json.loads(pkg_path.read_text())
+    pkg["version"] = ver_full
+    pkg_path.write_text(json.dumps(pkg, indent=2) + "\n")
+
+for cfg_path in (Path("capacitor.config.json"), Path("ios/App/App/capacitor.config.json")):
+    if cfg_path.is_file():
+        cfg = json.loads(cfg_path.read_text())
+        if bundle_id:
+            cfg["appId"] = bundle_id
+        if app_name:
+            cfg["appName"] = app_name
+        if base_url and isinstance(cfg.get("server"), dict) and "url" in cfg["server"]:
+            cfg["server"]["url"] = base_url
+        cfg_path.write_text(json.dumps(cfg, indent=2) + "\n")
+
+poshub_js = Path("www/poshub-config.js")
+if poshub_js.is_file():
+    content = poshub_js.read_text()
+    updates = {
+        "webUrl": base_url,
+        "database": database,
+        "posHubToken": token,
+        "posHubClientName": client_name,
+        "appVersion": ver_full,
+    }
+    for key, val in updates.items():
+        if not val:
+            continue
+        escaped = val.replace("'", "\\'")
+        content = re.sub(
+            rf"(^\s*['\"]?{re.escape(key)}['\"]?\s*:\s*)['\"][^'\"]*['\"]",
+            rf"\g<1>'{escaped}'",
+            content,
+            flags=re.MULTILINE,
+        )
+    poshub_js.write_text(content)
+
+pbx = Path("ios/App/App.xcodeproj/project.pbxproj")
+if pbx.is_file():
+    txt = pbx.read_text()
+    txt = re.sub(r"(PRODUCT_BUNDLE_IDENTIFIER\s*=\s*)[^;]+;", rf"\g<1>{bundle_id};", txt)
+    txt = re.sub(r"(CURRENT_PROJECT_VERSION\s*=\s*)[^;]+;", rf"\g<1>{build_num};", txt)
+    txt = re.sub(r"(MARKETING_VERSION\s*=\s*)[^;]+;", rf"\g<1>{ver_name};", txt)
+    pbx.write_text(txt)
+PY
+
+  /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $BUNDLE_ID" ios/App/App/Info.plist 2>/dev/null || true
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION_NAME" ios/App/App/Info.plist 2>/dev/null || true
+  /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUMBER" ios/App/App/Info.plist 2>/dev/null || true
+  if [ -n "$APP_NAME" ] && [ "${POSHUB_SKIP_APP_NAME_PATCH:-false}" != "true" ]; then
+    /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName $APP_NAME" ios/App/App/Info.plist 2>/dev/null || true
+    /usr/libexec/PlistBuddy -c "Set :CFBundleName $APP_NAME" ios/App/App/Info.plist 2>/dev/null || true
+  fi
+
+  npm install
+  npm run build
+  npx cap sync ios
+  (cd ios/App && pod install --repo-update)
+
+  keychain initialize
+  KEYCHAIN_PATH=$(keychain get-default)
+  app-store-connect fetch-signing-files "$BUNDLE_ID" --type IOS_APP_STORE --create
+  prune_duplicate_certificates
+  keychain add-certificates --allow-all-applications
+  security set-key-partition-list -S apple-tool:,apple:,codesign:,productsign: -s -k "" "$KEYCHAIN_PATH" || true
+  xcode-project use-profiles --project "ios/App/App.xcodeproj"
+
+  if [ -d "ios/App/App.xcworkspace" ]; then
+    xcode-project build-ipa \
+      --workspace "ios/App/App.xcworkspace" \
+      --scheme "App" \
+      --export-options-plist="$HOME/export_options.plist" \
+      --archive-flags="-destination generic/platform=iOS"
+  else
+    xcode-project build-ipa \
+      --project "ios/App/App.xcodeproj" \
+      --scheme "App" \
+      --export-options-plist="$HOME/export_options.plist" \
+      --archive-flags="-destination generic/platform=iOS"
+  fi
+
+  IPA_FILE=$(find build -name "*.ipa" 2>/dev/null | head -n 1)
+  if [ -z "$IPA_FILE" ]; then
+    echo "Error: No .ipa found after xcode-project build-ipa" >&2
+    exit 1
+  fi
+  app-store-connect publish --path "$IPA_FILE" --testflight
+  exit 0
+fi
+
+# ---------------------------------------------------------------------------
+# HMX POS (Flutter) - iOS Flow
+# ---------------------------------------------------------------------------
+if [ "$PLATFORM" = "ios" ]; then
+  require_env APP_STORE_CONNECT_ISSUER_ID
+  require_env APP_STORE_CONNECT_KEY_IDENTIFIER
+  require_env APP_STORE_CONNECT_PRIVATE_KEY
+  require_env CERTIFICATE_PRIVATE_KEY
+
+  sed -i '' -E "s/^version: .*/version: ${APP_VERSION_NAME}+${BUILD_NUMBER}/" pubspec.yaml
+  /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $BUNDLE_ID" ios/Runner/Info.plist || true
+  sed -i '' -E "s/PRODUCT_BUNDLE_IDENTIFIER = [^;]+;/PRODUCT_BUNDLE_IDENTIFIER = $BUNDLE_ID;/g" \
+    ios/Runner.xcodeproj/project.pbxproj
+
+  keychain initialize
+  KEYCHAIN_PATH=$(keychain get-default)
+  app-store-connect fetch-signing-files "$BUNDLE_ID" --type IOS_APP_STORE --create
+  prune_duplicate_certificates
+  keychain add-certificates --allow-all-applications
+  security set-key-partition-list -S apple-tool:,apple:,codesign:,productsign: -s -k "" "$KEYCHAIN_PATH" || true
+  xcode-project use-profiles --project "ios/Runner.xcodeproj"
+
+  setup_fvm_flutter "$APP_DIR"
+  fvm flutter pub get
+  (cd ios && pod install --repo-update)
+
+  fvm flutter build ipa --release \
+    --build-name="$APP_VERSION_NAME" \
+    --build-number="$BUILD_NUMBER" \
+    --export-options-plist="$HOME/export_options.plist"
+
+  IPA_FILE=$(find build -name "*.ipa" 2>/dev/null | head -n 1)
+  if [ -z "$IPA_FILE" ]; then
+    echo "Error: No .ipa found after flutter build ipa" >&2
+    exit 1
+  fi
+  app-store-connect publish --path "$IPA_FILE" --testflight
+  exit 0
+fi
+
+# ---------------------------------------------------------------------------
+# HMX POS (Flutter) - macOS Flow (.dmg for POS Hub or .pkg for Mac App Store)
+# ---------------------------------------------------------------------------
+if [ "$PLATFORM" = "macos" ]; then
+  sed -i '' -E "s/^version: .*/version: ${APP_VERSION_NAME}+${BUILD_NUMBER}/" pubspec.yaml
+  if [ -n "$BUNDLE_ID" ]; then
+    /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $BUNDLE_ID" macos/Runner/Info.plist || true
+    sed -i '' -E "s/^PRODUCT_BUNDLE_IDENTIFIER = .*/PRODUCT_BUNDLE_IDENTIFIER = $BUNDLE_ID/" \
+      macos/Runner/Configs/AppInfo.xcconfig
+    sed -i '' -E "s/PRODUCT_BUNDLE_IDENTIFIER = [^;]+;/PRODUCT_BUNDLE_IDENTIFIER = $BUNDLE_ID;/g" \
+      macos/Runner.xcodeproj/project.pbxproj
+  fi
+  if [ -n "$APP_NAME" ] && [ "${POSHUB_SKIP_APP_NAME_PATCH:-false}" != "true" ]; then
+    /usr/libexec/PlistBuddy -c "Set :CFBundleName $APP_NAME" macos/Runner/Info.plist || true
+    /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName $APP_NAME" macos/Runner/Info.plist || true
+  fi
+
+  setup_fvm_flutter "$APP_DIR"
+  fvm flutter config --enable-macos-desktop
+  fvm flutter pub get
+  (cd macos && pod install --repo-update)
+
+  CERT_KEY="${MACOS_CERTIFICATE_PRIVATE_KEY:-${CERTIFICATE_PRIVATE_KEY:-}}"
+  if [ "$DIST_TARGET" = "app_store" ]; then
+    require_env APP_STORE_CONNECT_ISSUER_ID
+    require_env APP_STORE_CONNECT_KEY_IDENTIFIER
+    require_env APP_STORE_CONNECT_PRIVATE_KEY
+    if [ -z "$CERT_KEY" ]; then
+      echo "Error: CERTIFICATE_PRIVATE_KEY is required for Mac App Store builds." >&2
+      exit 1
+    fi
+  fi
+
+  keychain initialize
+  KEYCHAIN_PATH=$(keychain get-default)
+  for ca_url in \
+    "https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer" \
+    "https://www.apple.com/certificateauthority/DeveloperIDCA.cer" \
+    "https://www.apple.com/certificateauthority/AppleWWDRCAG3.cer"; do
+    ca_file="/tmp/$(basename "$ca_url")"
+    if curl -fsSL "$ca_url" -o "$ca_file"; then
+      security import "$ca_file" -k "$KEYCHAIN_PATH" -T /usr/bin/codesign -T /usr/bin/productsign || true
+    fi
+  done
+
+  CERT_DIR="$HOME/Library/Developer/Xcode/UserData/Certificates"
+  mkdir -p "$CERT_DIR"
+
+  if [ "$DIST_TARGET" = "app_store" ]; then
+    app-store-connect fetch-signing-files "$BUNDLE_ID" \
+      --platform MAC_OS \
+      --type MAC_APP_STORE \
+      --certificate-key="$CERT_KEY" \
+      --certificates-dir="$CERT_DIR" \
+      --create
+    prune_duplicate_certificates
+    app-store-connect certificates list \
+      --type MAC_INSTALLER_DISTRIBUTION \
+      --certificate-key="$CERT_KEY" \
+      --certificates-dir="$CERT_DIR" \
+      --save
+    if ! compgen -G "$CERT_DIR/MAC_INSTALLER_DISTRIBUTION*.p12" > /dev/null; then
+      app-store-connect certificates create \
+        --type MAC_INSTALLER_DISTRIBUTION \
+        --certificate-key="$CERT_KEY" \
+        --certificates-dir="$CERT_DIR" \
+        --save
+    fi
+    keychain add-certificates --allow-all-applications
+    security set-key-partition-list -S apple-tool:,apple:,codesign:,productsign: -s -k "" "$KEYCHAIN_PATH" || true
+    xcode-project use-profiles --project "macos/Runner.xcodeproj"
+  else
+    if [ -n "${MACOS_CERTIFICATE_P12:-}" ]; then
+      echo "$MACOS_CERTIFICATE_P12" | base64 --decode > "$CERT_DIR/DEVELOPER_ID_APPLICATION_manual.p12"
+      keychain add-certificates \
+        --allow-all-applications \
+        --certificate "$CERT_DIR/DEVELOPER_ID_APPLICATION_manual.p12" \
+        --certificate-password "${MACOS_CERTIFICATE_PASSWORD:-}"
+      security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "" "$KEYCHAIN_PATH" || true
+    elif [ -n "$CERT_KEY" ] && [ -n "${APP_STORE_CONNECT_ISSUER_ID:-}" ] && [ -n "${APP_STORE_CONNECT_KEY_IDENTIFIER:-}" ] && [ -n "${APP_STORE_CONNECT_PRIVATE_KEY:-}" ]; then
+      app-store-connect certificates list \
+        --type DEVELOPER_ID_APPLICATION DEVELOPER_ID_APPLICATION_G2 \
+        --certificate-key="$CERT_KEY" \
+        --certificates-dir="$CERT_DIR" \
+        --save || true
+      if ! compgen -G "$CERT_DIR/DEVELOPER_ID_APPLICATION*.p12" > /dev/null; then
+        app-store-connect certificates create \
+          --type DEVELOPER_ID_APPLICATION \
+          --certificate-key="$CERT_KEY" \
+          --certificates-dir="$CERT_DIR" \
+          --save || echo "Warning: Could not auto-create DEVELOPER_ID_APPLICATION certificate; falling back to ad-hoc signing (-)."
+      fi
+      if compgen -G "$CERT_DIR/*.p12" > /dev/null; then
+        keychain add-certificates --allow-all-applications
+        security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "" "$KEYCHAIN_PATH" || true
+      else
+        echo "No .p12 certificate found in $CERT_DIR; proceeding with ad-hoc signing (-) for POS Hub .dmg."
+      fi
+    else
+      echo "Apple Developer ID credentials not configured; proceeding with ad-hoc signing (-) for POS Hub .dmg."
+    fi
+  fi
+
+  fvm flutter build macos --release \
+    --build-name="$APP_VERSION_NAME" \
+    --build-number="$BUILD_NUMBER"
+
+  APP_BUNDLE=$(find "$(pwd)/build/macos/Build/Products/Release" -name "*.app" -maxdepth 1 | head -n 1)
+  if [ -z "$APP_BUNDLE" ]; then
+    echo "Error: Built macOS .app bundle not found in build/macos/Build/Products/Release" >&2
+    exit 1
+  fi
+  APP_DIR_OUT=$(dirname "$APP_BUNDLE")
+
+  if [ "$DIST_TARGET" = "app_store" ]; then
+    PACKAGE_NAME="$(basename "$APP_BUNDLE" .app).pkg"
+    UNSIGNED_PKG="$APP_DIR_OUT/unsigned.pkg"
+    SIGNED_PKG="$APP_DIR_OUT/$PACKAGE_NAME"
+    xcrun productbuild --component "$APP_BUNDLE" /Applications/ "$UNSIGNED_PKG"
+    INSTALLER_CERT_NAME=$(keychain list-certificates \
+      | jq -r '.[] | select(.common_name | contains("Mac Installer Distribution") or contains("Mac Developer Installer") or contains("3rd Party Mac Developer Installer")) | .common_name' \
+      | head -n 1)
+    if [ -z "$INSTALLER_CERT_NAME" ]; then
+      echo "Error: Mac Installer Distribution certificate not found in keychain." >&2
+      exit 1
+    fi
+    xcrun productsign --sign "$INSTALLER_CERT_NAME" "$UNSIGNED_PKG" "$SIGNED_PKG"
+    rm -f "$UNSIGNED_PKG"
+    app-store-connect publish --path "$SIGNED_PKG" --testflight
+    exit 0
+  fi
+
+  DEV_ID_CERT=$(keychain list-certificates 2>/dev/null \
+    | jq -r '.[] | select(.common_name | contains("Developer ID Application")) | .common_name' \
+    | head -n 1 || true)
+
+  ENTITLEMENTS_ARGS=()
+  if [ -f "macos/Runner/Release.entitlements" ]; then
+    ENTITLEMENTS_ARGS=(--entitlements "macos/Runner/Release.entitlements")
+  fi
+
+  if [ -n "$DEV_ID_CERT" ]; then
+    echo "Signing embedded frameworks and dylibs with: $DEV_ID_CERT"
+    if [ -d "$APP_BUNDLE/Contents/Frameworks" ]; then
+      find "$APP_BUNDLE/Contents/Frameworks" -type f -name "*.dylib" -print0 | while IFS= read -r -d '' bin; do
+        codesign --force --verify --verbose --timestamp --options runtime --sign "$DEV_ID_CERT" "$bin"
+      done
+      find "$APP_BUNDLE/Contents/Frameworks" -maxdepth 2 -name "*.framework" -print0 | while IFS= read -r -d '' fw; do
+        codesign --force --verify --verbose --timestamp --options runtime --sign "$DEV_ID_CERT" "$fw"
+      done
+    fi
+    codesign --force --verify --verbose --timestamp --options runtime \
+      "${ENTITLEMENTS_ARGS[@]}" \
+      --sign "$DEV_ID_CERT" "$APP_BUNDLE"
+    codesign --verify --deep --strict --verbose=2 "$APP_BUNDLE"
+  else
+    echo "Developer ID Application certificate not found in keychain; signing .app bundle with ad-hoc identity (-)"
+    codesign --force --deep "${ENTITLEMENTS_ARGS[@]}" --sign "-" "$APP_BUNDLE"
+  fi
+
+  DMG_NAME="${CLIENT_SLUG}-macos-${APP_VERSION_NAME}.dmg"
+  DMG_PATH="$APP_DIR_OUT/$DMG_NAME"
+  rm -f "$DMG_PATH"
+
+  ICON_PATH="$(pwd)/macos/Runner/Assets.xcassets/AppIcon.appiconset/app_icon_512.png"
+  python3 - "$APP_NAME" "$ICON_PATH" "$APP_BUNDLE" <<'PY' > /tmp/appdmg.json
+import json, os, sys
+title, icon_path, app_bundle = sys.argv[1] or "POS", sys.argv[2], sys.argv[3]
+spec = {
+    "title": title[:27],
+    "window": {"size": {"width": 600, "height": 400}},
+    "format": "UDZO",
+    "contents": [
+        {"x": 180, "y": 190, "type": "file", "path": app_bundle},
+        {"x": 420, "y": 190, "type": "link", "path": "/Applications"},
+    ],
+}
+if os.path.isfile(icon_path):
+    spec["icon"] = icon_path
+json.dump(spec, sys.stdout, indent=2)
+PY
+
+  npx --yes appdmg /tmp/appdmg.json "$DMG_PATH"
+  if [ -n "$DEV_ID_CERT" ]; then
+    codesign --force --timestamp --sign "$DEV_ID_CERT" "$DMG_PATH"
+    if [ -f /tmp/asc_api_key.p8 ] && [ -n "${APP_STORE_CONNECT_KEY_IDENTIFIER:-}" ] && [ -n "${APP_STORE_CONNECT_ISSUER_ID:-}" ]; then
+      echo "Submitting $DMG_NAME to Apple Notarization service..."
+      xcrun notarytool submit "$DMG_PATH" \
+        --key /tmp/asc_api_key.p8 \
+        --key-id "$APP_STORE_CONNECT_KEY_IDENTIFIER" \
+        --issuer "$APP_STORE_CONNECT_ISSUER_ID" \
+        --wait
+      xcrun stapler staple "$DMG_PATH"
+      xcrun stapler validate "$DMG_PATH"
+    fi
+  else
+    codesign --force --sign "-" "$DMG_PATH"
+  fi
+
+  cp -f "$DMG_PATH" "$POSHUB_ARTIFACT_DIR/$DMG_NAME"
+  printf '# Release Notes\n\nGenerated by POS Hub via GitHub Actions (macOS).' > "$POSHUB_ARTIFACT_DIR/release_notes.md"
+  exit 0
+fi
+
+echo "Error: unsupported Apple platform '$PLATFORM'" >&2
+exit 1
