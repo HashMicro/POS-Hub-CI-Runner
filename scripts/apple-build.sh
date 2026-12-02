@@ -177,14 +177,88 @@ PY
 
 setup_fvm_flutter() {
   local app_dir="$1"
-  cd "$app_dir"
-  if [ -f ".fvmrc" ] || [ -f ".fvm/fvm_config.json" ]; then
-    fvm install
+  local fvm_root=""
+  if [ -f "$app_dir/.fvmrc" ] || [ -f "$app_dir/.fvm/fvm_config.json" ]; then
+    fvm_root="$app_dir"
+  elif [ -n "${SOURCE_DIR:-}" ] && { [ -f "$SOURCE_DIR/.fvmrc" ] || [ -f "$SOURCE_DIR/.fvm/fvm_config.json" ]; }; then
+    fvm_root="$SOURCE_DIR"
+  fi
+  if [ -n "$fvm_root" ]; then
+    echo "Using FVM configuration in $fvm_root..."
+    (cd "$fvm_root" && fvm install)
   else
     echo "No .fvmrc found; installing stable Flutter via FVM..."
-    fvm install stable
-    fvm use stable --force
+    (cd "$app_dir" && fvm install stable && fvm use stable --force)
   fi
+  cd "$app_dir"
+}
+
+align_macos_deployment_target() {
+  python3 - <<'PY'
+import re
+from pathlib import Path
+
+def parse_ver(v):
+    return tuple(int(p) for p in v.split(".") if p.isdigit())
+
+podspecs = []
+main_spec = Path("macos/Flutter/ephemeral/FlutterMacOS.podspec")
+if main_spec.is_file():
+    podspecs.append(main_spec)
+plugins_dir = Path("macos/Flutter/ephemeral/.symlinks/plugins")
+if plugins_dir.is_dir():
+    podspecs.extend(plugins_dir.glob("*/macos/*.podspec"))
+
+pat = re.compile(r"(?:s\.platform\s*=\s*:osx\s*,|s\.osx\.deployment_target\s*=)\s*['\"]([0-9]+(?:\.[0-9]+)*)['\"]")
+required_ver = None
+for spec in podspecs:
+    try:
+        text = spec.read_text(errors="ignore")
+    except Exception:
+        continue
+    for m in pat.finditer(text):
+        v = m.group(1)
+        if required_ver is None or parse_ver(v) > parse_ver(required_ver):
+            required_ver = v
+
+if not required_ver:
+    raise SystemExit(0)
+
+podfile = Path("macos/Podfile")
+if podfile.is_file():
+    pf_text = podfile.read_text()
+    m = re.search(r"(?m)^\s*#?\s*platform\s*:osx\s*,\s*['\"]([0-9]+(?:\.[0-9]+)*)['\"]", pf_text)
+    current = m.group(1) if m else "10.14"
+    if parse_ver(required_ver) > parse_ver(current):
+        print(f"Raising macOS deployment target from {current} to {required_ver} to match FlutterMacOS/plugin podspecs")
+        pf_text = re.sub(
+            r"(?m)^\s*#?\s*platform\s*:osx\s*,\s*['\"][0-9]+(?:\.[0-9]+)*['\"]",
+            f"platform :osx, '{required_ver}'",
+            pf_text,
+            count=1,
+        )
+        pf_text = re.sub(
+            r"(config\.build_settings\['MACOSX_DEPLOYMENT_TARGET'\]\.to_f\s*<\s*)[0-9]+(?:\.[0-9]+)*",
+            rf"\g<1>{required_ver}",
+            pf_text,
+        )
+        pf_text = re.sub(
+            r"(config\.build_settings\['MACOSX_DEPLOYMENT_TARGET'\]\s*=\s*)['\"][0-9]+(?:\.[0-9]+)*['\"]",
+            rf"\g<1>'{required_ver}'",
+            pf_text,
+        )
+        podfile.write_text(pf_text)
+
+        pbx = Path("macos/Runner.xcodeproj/project.pbxproj")
+        if pbx.is_file():
+            pbx_text = pbx.read_text()
+            pbx_text = re.sub(
+                r"(MACOSX_DEPLOYMENT_TARGET\s*=\s*)[0-9]+(?:\.[0-9]+)*;",
+                rf"\g<1>{required_ver};",
+                pbx_text,
+            )
+            pbx.write_text(pbx_text)
+PY
 }
 
 require_env POSHUB_WORK_DIR
@@ -535,6 +609,7 @@ if [ "$PLATFORM" = "macos" ]; then
   setup_fvm_flutter "$APP_DIR"
   fvm flutter config --enable-macos-desktop
   fvm flutter pub get
+  align_macos_deployment_target
   (cd macos && pod install --repo-update)
 
   CERT_KEY="${MACOS_CERTIFICATE_PRIVATE_KEY:-${CERTIFICATE_PRIVATE_KEY:-}}"
