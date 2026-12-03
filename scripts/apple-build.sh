@@ -132,23 +132,39 @@ import hashlib, plistlib, subprocess
 from pathlib import Path
 from cryptography.hazmat.primitives.serialization import Encoding, pkcs12
 
-prof_dir = Path.home() / "Library" / "MobileDevice" / "Provisioning Profiles"
-cert_dir = Path.home() / "Library" / "Developer" / "Xcode" / "UserData" / "Certificates"
+prof_dirs = [
+    Path.home() / "Library" / "MobileDevice" / "Provisioning Profiles",
+    Path.home() / "Library" / "Developer" / "Xcode" / "UserData" / "Provisioning Profiles",
+]
+cert_dirs = [
+    Path.home() / "Library" / "Developer" / "Xcode" / "UserData" / "Certificates",
+    Path.home() / "Library" / "MobileDevice" / "Certificates",
+]
 
-allowed_sha256 = set()
-if prof_dir.is_dir():
-    for prof in list(prof_dir.glob("*.mobileprovision")) + list(prof_dir.glob("*.provisionprofile")):
+allowed_sha256 = {}
+for prof_dir in prof_dirs:
+    if not prof_dir.is_dir():
+        continue
+    for prof in sorted(list(prof_dir.glob("*.mobileprovision")) + list(prof_dir.glob("*.provisionprofile"))):
         try:
             xml_bytes = subprocess.check_output(["security", "cms", "-D", "-i", str(prof)])
             plist = plistlib.loads(xml_bytes)
+            prof_name = plist.get("Name", prof.name)
             for cert_der in plist.get("DeveloperCertificates", []):
-                allowed_sha256.add(hashlib.sha256(bytes(cert_der)).hexdigest())
+                digest = hashlib.sha256(bytes(cert_der)).hexdigest()
+                allowed_sha256[digest] = prof_name
+                print(f"Profile '{prof_name}' ({prof.name}) allows cert sha256={digest[:16]}...")
         except Exception as exc:
-            print(f"Warning: could not inspect profile {prof.name}: {exc}")
+            print(f"Warning: could not inspect profile {prof}: {exc}")
 
-if allowed_sha256 and cert_dir.is_dir():
+all_p12 = []
+for cert_dir in cert_dirs:
+    if cert_dir.is_dir():
+        all_p12.extend(sorted(cert_dir.glob("*.p12")))
+
+if allowed_sha256 and all_p12:
     matched, unmatched = [], []
-    for p12_path in sorted(cert_dir.glob("*.p12")):
+    for p12_path in all_p12:
         try:
             raw = p12_path.read_bytes()
             cert = None
@@ -159,20 +175,50 @@ if allowed_sha256 and cert_dir.is_dir():
                 except Exception:
                     continue
             if cert is None:
+                print(f"Warning: could not load .p12 {p12_path}")
                 continue
             digest = hashlib.sha256(cert.public_bytes(Encoding.DER)).hexdigest()
+            serial_hex = format(cert.serial_number, "X")
+            print(f"Downloaded .p12 {p12_path.name}: serial={serial_hex} sha256={digest[:16]}...")
             if digest in allowed_sha256:
                 matched.append((p12_path, digest))
             else:
                 unmatched.append((p12_path, digest))
         except Exception as exc:
-            print(f"Warning: could not inspect {p12_path.name}: {exc}")
+            print(f"Warning: could not inspect {p12_path}: {exc}")
 
     if matched and unmatched:
         for p12_path, digest in unmatched:
-            print(f"Removing duplicate certificate {p12_path.name} ({digest[:12]}) not included in provisioning profile")
+            print(f"Removing duplicate certificate {p12_path} ({digest[:12]}) not included in provisioning profile")
             p12_path.unlink(missing_ok=True)
+    elif not matched and unmatched:
+        allowed_list = ", ".join(sorted(k[:16] for k in allowed_sha256))
+        found_list = ", ".join(f"{p.name}:{d[:16]}" for p, d in unmatched)
+        raise SystemExit(
+            f"Certificate mismatch: none of the downloaded .p12 certificates ({found_list}) "
+            f"are included in the fetched provisioning profile(s) (allowed sha256: {allowed_list}). "
+            f"Update CERTIFICATE_PRIVATE_KEY to match the profile's certificate or delete & regenerate the App Store provisioning profile in Apple Developer Portal."
+        )
 PY
+}
+
+setup_ios_signing() {
+  local bundle_id="$1"
+  local project_path="$2"
+  keychain initialize
+  local keychain_path
+  keychain_path=$(keychain get-default)
+  if curl -fsSL "https://www.apple.com/certificateauthority/AppleWWDRCAG3.cer" -o /tmp/AppleWWDRCAG3.cer; then
+    security import /tmp/AppleWWDRCAG3.cer -k "$keychain_path" -T /usr/bin/codesign || true
+  fi
+  local cert_dir="$HOME/Library/Developer/Xcode/UserData/Certificates"
+  mkdir -p "$cert_dir"
+  app-store-connect fetch-signing-files "$bundle_id" --type IOS_APP_STORE --certificates-dir="$cert_dir" --create
+  prune_duplicate_certificates
+  keychain add-certificates --allow-all-applications
+  security set-key-partition-list -S apple-tool:,apple:,codesign:,productsign: -s -k "" "$keychain_path" || true
+  keychain list-certificates || true
+  xcode-project use-profiles --project "$project_path"
 }
 
 setup_fvm_flutter() {
@@ -523,13 +569,7 @@ PY
   npx cap sync ios
   (cd ios/App && pod install --repo-update)
 
-  keychain initialize
-  KEYCHAIN_PATH=$(keychain get-default)
-  app-store-connect fetch-signing-files "$BUNDLE_ID" --type IOS_APP_STORE --create
-  prune_duplicate_certificates
-  keychain add-certificates --allow-all-applications
-  security set-key-partition-list -S apple-tool:,apple:,codesign:,productsign: -s -k "" "$KEYCHAIN_PATH" || true
-  xcode-project use-profiles --project "ios/App/App.xcodeproj"
+  setup_ios_signing "$BUNDLE_ID" "ios/App/App.xcodeproj"
 
   if [ -d "ios/App/App.xcworkspace" ]; then
     xcode-project build-ipa \
@@ -568,13 +608,7 @@ if [ "$PLATFORM" = "ios" ]; then
   sed -i '' -E "s/PRODUCT_BUNDLE_IDENTIFIER = [^;]+;/PRODUCT_BUNDLE_IDENTIFIER = $BUNDLE_ID;/g" \
     ios/Runner.xcodeproj/project.pbxproj
 
-  keychain initialize
-  KEYCHAIN_PATH=$(keychain get-default)
-  app-store-connect fetch-signing-files "$BUNDLE_ID" --type IOS_APP_STORE --create
-  prune_duplicate_certificates
-  keychain add-certificates --allow-all-applications
-  security set-key-partition-list -S apple-tool:,apple:,codesign:,productsign: -s -k "" "$KEYCHAIN_PATH" || true
-  xcode-project use-profiles --project "ios/Runner.xcodeproj"
+  setup_ios_signing "$BUNDLE_ID" "ios/Runner.xcodeproj"
 
   setup_fvm_flutter "$APP_DIR"
   fvm flutter precache --ios
