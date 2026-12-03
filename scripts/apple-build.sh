@@ -127,18 +127,19 @@ PY
 }
 
 prune_duplicate_certificates() {
-  python3 - <<'PY'
-import hashlib, plistlib, subprocess
+  local bundle_id="$1"
+  local keychain_path="$2"
+  python3 - "$bundle_id" "$keychain_path" <<'PY'
+import hashlib, plistlib, re, subprocess, sys
 from pathlib import Path
-from cryptography.hazmat.primitives.serialization import Encoding, pkcs12
+from cryptography import x509
+from cryptography.hazmat.primitives.serialization import Encoding
+
+bundle_id, keychain_path = sys.argv[1], sys.argv[2]
 
 prof_dirs = [
     Path.home() / "Library" / "MobileDevice" / "Provisioning Profiles",
     Path.home() / "Library" / "Developer" / "Xcode" / "UserData" / "Provisioning Profiles",
-]
-cert_dirs = [
-    Path.home() / "Library" / "Developer" / "Xcode" / "UserData" / "Certificates",
-    Path.home() / "Library" / "MobileDevice" / "Certificates",
 ]
 
 allowed_sha256 = {}
@@ -150,55 +151,82 @@ for prof_dir in prof_dirs:
             xml_bytes = subprocess.check_output(["security", "cms", "-D", "-i", str(prof)])
             plist = plistlib.loads(xml_bytes)
             prof_name = plist.get("Name", prof.name)
+            entitlements = plist.get("Entitlements", {})
+            app_id = str(
+                entitlements.get("application-identifier")
+                or entitlements.get("com.apple.application-identifier")
+                or ""
+            ).strip()
+            prof_bundle = app_id.split(".", 1)[1] if "." in app_id else app_id
+            if bundle_id and prof_bundle and prof_bundle != bundle_id:
+                print(f"Removing non-matching profile '{prof_name}' ({prof_bundle} != {bundle_id})")
+                prof.unlink(missing_ok=True)
+                continue
             for cert_der in plist.get("DeveloperCertificates", []):
                 digest = hashlib.sha256(bytes(cert_der)).hexdigest()
                 allowed_sha256[digest] = prof_name
-                print(f"Profile '{prof_name}' ({prof.name}) allows cert sha256={digest[:16]}...")
+                print(f"Matching profile '{prof_name}' ({prof_bundle}) allows cert sha256={digest[:16]}...")
         except Exception as exc:
             print(f"Warning: could not inspect profile {prof}: {exc}")
 
-all_p12 = []
-for cert_dir in cert_dirs:
-    if cert_dir.is_dir():
-        all_p12.extend(sorted(cert_dir.glob("*.p12")))
+if not allowed_sha256:
+    print(f"Warning: no DeveloperCertificates found in provisioning profiles for {bundle_id}; skipping keychain prune.")
+    raise SystemExit(0)
 
-if allowed_sha256 and all_p12:
-    matched, unmatched = [], []
-    for p12_path in all_p12:
+dump = subprocess.check_output(
+    ["security", "find-certificate", "-a", "-Z", "-p", keychain_path],
+    text=True,
+)
+blocks = re.findall(
+    r"SHA-1 hash:\s*([0-9A-Fa-f]{40}).*?(-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----)",
+    dump,
+    flags=re.DOTALL,
+)
+
+app_cert_prefixes = (
+    "Apple Distribution",
+    "iPhone Distribution",
+    "Apple Development",
+    "iPhone Developer",
+    "Mac App Distribution",
+    "3rd Party Mac Developer Application",
+)
+
+matched, unmatched = [], []
+for sha1_hex, pem_text in blocks:
+    try:
+        cert = x509.load_pem_x509_certificate(pem_text.encode())
         try:
-            raw = p12_path.read_bytes()
-            cert = None
-            for pwd in (None, b""):
-                try:
-                    _, cert, _ = pkcs12.load_key_and_certificates(raw, pwd)
-                    break
-                except Exception:
-                    continue
-            if cert is None:
-                print(f"Warning: could not load .p12 {p12_path}")
+            bc = cert.extensions.get_extension_for_class(x509.BasicConstraints).value
+            if bc.ca:
                 continue
-            digest = hashlib.sha256(cert.public_bytes(Encoding.DER)).hexdigest()
-            serial_hex = format(cert.serial_number, "X")
-            print(f"Downloaded .p12 {p12_path.name}: serial={serial_hex} sha256={digest[:16]}...")
-            if digest in allowed_sha256:
-                matched.append((p12_path, digest))
-            else:
-                unmatched.append((p12_path, digest))
-        except Exception as exc:
-            print(f"Warning: could not inspect {p12_path}: {exc}")
+        except x509.ExtensionNotFound:
+            pass
+        cn_attrs = cert.subject.get_attributes_for_oid(x509.NameOID.COMMON_NAME)
+        cn = cn_attrs[0].value if cn_attrs else ""
+        if not any(cn.startswith(prefix) for prefix in app_cert_prefixes):
+            continue
+        digest = hashlib.sha256(cert.public_bytes(Encoding.DER)).hexdigest()
+        serial_hex = format(cert.serial_number, "X")
+        print(f"Keychain signing cert '{cn}': serial={serial_hex} sha1={sha1_hex} sha256={digest[:16]}...")
+        if digest in allowed_sha256:
+            matched.append((sha1_hex, serial_hex, digest))
+        else:
+            unmatched.append((sha1_hex, serial_hex, digest))
+    except Exception as exc:
+        print(f"Warning: could not inspect keychain cert {sha1_hex}: {exc}")
 
-    if matched and unmatched:
-        for p12_path, digest in unmatched:
-            print(f"Removing duplicate certificate {p12_path} ({digest[:12]}) not included in provisioning profile")
-            p12_path.unlink(missing_ok=True)
-    elif not matched and unmatched:
-        allowed_list = ", ".join(sorted(k[:16] for k in allowed_sha256))
-        found_list = ", ".join(f"{p.name}:{d[:16]}" for p, d in unmatched)
-        raise SystemExit(
-            f"Certificate mismatch: none of the downloaded .p12 certificates ({found_list}) "
-            f"are included in the fetched provisioning profile(s) (allowed sha256: {allowed_list}). "
-            f"Update CERTIFICATE_PRIVATE_KEY to match the profile's certificate or delete & regenerate the App Store provisioning profile in Apple Developer Portal."
-        )
+if matched and unmatched:
+    for sha1_hex, serial_hex, digest in unmatched:
+        print(f"Deleting duplicate keychain cert serial={serial_hex} ({digest[:12]}) not in profile for {bundle_id}")
+        subprocess.check_call(["security", "delete-certificate", "-Z", sha1_hex, keychain_path])
+elif not matched and unmatched:
+    allowed_list = ", ".join(sorted(k[:16] for k in allowed_sha256))
+    found_list = ", ".join(f"{serial}:{d[:16]}" for _, serial, d in unmatched)
+    raise SystemExit(
+        f"Certificate mismatch for {bundle_id}: keychain certificates ({found_list}) "
+        f"are not included in the provisioning profile (allowed sha256: {allowed_list})."
+    )
 PY
 }
 
@@ -214,8 +242,8 @@ setup_ios_signing() {
   local cert_dir="$HOME/Library/Developer/Xcode/UserData/Certificates"
   mkdir -p "$cert_dir"
   app-store-connect fetch-signing-files "$bundle_id" --type IOS_APP_STORE --certificates-dir="$cert_dir" --create
-  prune_duplicate_certificates
   keychain add-certificates --allow-all-applications
+  prune_duplicate_certificates "$bundle_id" "$keychain_path"
   security set-key-partition-list -S apple-tool:,apple:,codesign:,productsign: -s -k "" "$keychain_path" || true
   keychain list-certificates || true
   xcode-project use-profiles --project "$project_path"
@@ -686,7 +714,6 @@ if [ "$PLATFORM" = "macos" ]; then
       --certificate-key="$CERT_KEY" \
       --certificates-dir="$CERT_DIR" \
       --create
-    prune_duplicate_certificates
     app-store-connect certificates list \
       --type MAC_INSTALLER_DISTRIBUTION \
       --certificate-key="$CERT_KEY" \
@@ -700,6 +727,7 @@ if [ "$PLATFORM" = "macos" ]; then
         --save
     fi
     keychain add-certificates --allow-all-applications
+    prune_duplicate_certificates "$BUNDLE_ID" "$KEYCHAIN_PATH"
     security set-key-partition-list -S apple-tool:,apple:,codesign:,productsign: -s -k "" "$KEYCHAIN_PATH" || true
     xcode-project use-profiles --project "macos/Runner.xcodeproj"
   else
