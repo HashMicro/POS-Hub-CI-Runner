@@ -5,6 +5,7 @@ set -euo pipefail
 # Supports:
 #   - HMX POS (Flutter) -> iOS (.ipa -> TestFlight)
 #   - HMX POS (Flutter) -> macOS (.dmg -> POS Hub, or .pkg -> Mac App Store / TestFlight)
+#   - POS Logger (Flutter pos_cache) -> iOS (.ipa -> TestFlight)
 #   - Capacitor (pos-capacitor) -> iOS (.ipa -> TestFlight)
 
 require_env() {
@@ -259,12 +260,98 @@ setup_fvm_flutter() {
   fi
   if [ -n "$fvm_root" ]; then
     echo "Using FVM configuration in $fvm_root..."
-    (cd "$fvm_root" && fvm install)
+    local fvm_ver=""
+    fvm_ver=$(python3 - "$fvm_root" <<'PY'
+import json, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+for name, key in ((".fvmrc", "flutter"), (".fvm/fvm_config.json", "flutterSdkVersion")):
+    p = root / name
+    if not p.is_file():
+        continue
+    raw = p.read_text().strip()
+    if not raw:
+        continue
+    if raw.startswith("{"):
+        data = json.loads(raw)
+        val = str(data.get(key, "")).strip()
+        if val:
+            print(val)
+            raise SystemExit(0)
+    else:
+        print(raw.split()[0])
+        raise SystemExit(0)
+PY
+)
+    if [ -n "$fvm_ver" ]; then
+      echo "Installing and activating Flutter $fvm_ver inside $app_dir via FVM..."
+      (cd "$app_dir" && fvm install "$fvm_ver" && (fvm use "$fvm_ver" --force --skip-pub-get || fvm use "$fvm_ver" --force))
+    else
+      (cd "$fvm_root" && fvm install)
+    fi
   else
     echo "No .fvmrc found; installing stable Flutter via FVM..."
-    (cd "$app_dir" && fvm install stable && fvm use stable --force)
+    (cd "$app_dir" && fvm install stable && (fvm use stable --force --skip-pub-get || fvm use stable --force))
   fi
   cd "$app_dir"
+}
+
+align_ios_deployment_target() {
+  python3 - <<'PY'
+import re
+from pathlib import Path
+
+def parse_ver(v):
+    return tuple(int(p) for p in v.split(".") if p.isdigit())
+
+podspecs = []
+for pattern in (
+    "ios/.symlinks/flutter/*/Flutter.podspec",
+    "ios/Flutter/Flutter.podspec",
+    "ios/.symlinks/plugins/*/ios/*.podspec",
+):
+    podspecs.extend(Path(".").glob(pattern))
+
+pat = re.compile(r"(?:s\.platform\s*=\s*:ios\s*,|s\.ios\.deployment_target\s*=)\s*['\"]([0-9]+(?:\.[0-9]+)*)['\"]")
+required_ver = None
+for spec in podspecs:
+    try:
+        text = spec.read_text(errors="ignore")
+    except Exception:
+        continue
+    for m in pat.finditer(text):
+        v = m.group(1)
+        if required_ver is None or parse_ver(v) > parse_ver(required_ver):
+            required_ver = v
+
+if not required_ver:
+    raise SystemExit(0)
+
+podfile = Path("ios/Podfile")
+if podfile.is_file():
+    pf_text = podfile.read_text()
+    m = re.search(r"(?m)^\s*#?\s*platform\s*:ios\s*,\s*['\"]([0-9]+(?:\.[0-9]+)*)['\"]", pf_text)
+    current = m.group(1) if m else "12.0"
+    if parse_ver(required_ver) > parse_ver(current):
+        print(f"Raising iOS deployment target from {current} to {required_ver} to match Flutter/plugin podspecs")
+        pf_text = re.sub(
+            r"(?m)^\s*#?\s*platform\s*:ios\s*,\s*['\"][0-9]+(?:\.[0-9]+)*['\"]",
+            f"platform :ios, '{required_ver}'",
+            pf_text,
+            count=1,
+        )
+        podfile.write_text(pf_text)
+
+        pbx = Path("ios/Runner.xcodeproj/project.pbxproj")
+        if pbx.is_file():
+            pbx_text = pbx.read_text()
+            pbx_text = re.sub(
+                r"(IPHONEOS_DEPLOYMENT_TARGET\s*=\s*)[0-9]+(?:\.[0-9]+)*;",
+                rf"\g<1>{required_ver};",
+                pbx_text,
+            )
+            pbx.write_text(pbx_text)
+PY
 }
 
 align_macos_deployment_target() {
@@ -623,7 +710,7 @@ PY
 fi
 
 # ---------------------------------------------------------------------------
-# HMX POS (Flutter) - iOS Flow
+# HMX POS & POS Logger (Flutter) - iOS Flow
 # ---------------------------------------------------------------------------
 if [ "$PLATFORM" = "ios" ]; then
   require_env APP_STORE_CONNECT_ISSUER_ID
@@ -633,14 +720,75 @@ if [ "$PLATFORM" = "ios" ]; then
 
   sed -i '' -E "s/^version: .*/version: ${APP_VERSION_NAME}+${BUILD_NUMBER}/" pubspec.yaml
   /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $BUNDLE_ID" ios/Runner/Info.plist || true
-  sed -i '' -E "s/PRODUCT_BUNDLE_IDENTIFIER = [^;]+;/PRODUCT_BUNDLE_IDENTIFIER = $BUNDLE_ID;/g" \
-    ios/Runner.xcodeproj/project.pbxproj
+
+  python3 - "$BUNDLE_ID" "$APP_NAME" "$APP_TYPE" <<'PY'
+import os, re, sys
+from pathlib import Path
+
+bundle_id, app_name, app_type = sys.argv[1:4]
+skip_name = os.environ.get("POSHUB_SKIP_APP_NAME_PATCH", "false").lower() == "true"
+
+pbx = Path("ios/Runner.xcodeproj/project.pbxproj")
+if pbx.is_file():
+    txt = pbx.read_text()
+    def repl_bundle(m):
+        prefix, current = m.group(1), m.group(2).strip().strip("'\"")
+        if current.endswith(".RunnerTests"):
+            return f"{prefix}{bundle_id}.RunnerTests;"
+        return f"{prefix}{bundle_id};"
+    txt = re.sub(r"(PRODUCT_BUNDLE_IDENTIFIER\s*=\s*)([^;]+);", repl_bundle, txt)
+    if app_name and not skip_name:
+        escaped_name = app_name.replace('"', '\\"')
+        txt = re.sub(
+            r'(INFOPLIST_KEY_CFBundleDisplayName\s*=\s*)"[^"]*";',
+            rf'\g<1>"{escaped_name}";',
+            txt,
+        )
+    pbx.write_text(txt)
+
+if app_type == "pos_logger":
+    app_cfg = Path("lib/constants/app_config.dart")
+    if app_cfg.is_file():
+        cfg_txt = app_cfg.read_text()
+        for key, val in (
+            ("serverUrl", os.environ.get("POSHUB_BASE_URL", "").strip()),
+            ("database", os.environ.get("POSHUB_DATABASE", "").strip()),
+            ("posHubToken", os.environ.get("POSHUB_TOKEN", "").strip()),
+            ("posHubClientName", os.environ.get("POSHUB_CLIENT_NAME", "").strip()),
+        ):
+            if not val:
+                continue
+            escaped = val.replace("\\", "\\\\").replace("'", "\\'")
+            cfg_txt = re.sub(
+                rf"(static\s+const\s+String\s+{re.escape(key)}\s*=\s*)'[^']*'",
+                rf"\g<1>'{escaped}'",
+                cfg_txt,
+            )
+        app_cfg.write_text(cfg_txt)
+    if app_name and not skip_name:
+        app_names = Path("lib/constants/app_names.dart")
+        if app_names.is_file():
+            names_txt = app_names.read_text()
+            escaped = app_name.replace("\\", "\\\\").replace("'", "\\'")
+            names_txt = re.sub(
+                r"(static\s+const\s+(?:String\s+)?applicationName\s*=\s*)'[^']*'",
+                rf"\g<1>'{escaped}'",
+                names_txt,
+            )
+            app_names.write_text(names_txt)
+PY
+
+  if [ -n "$APP_NAME" ] && [ "${POSHUB_SKIP_APP_NAME_PATCH:-false}" != "true" ]; then
+    /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName $APP_NAME" ios/Runner/Info.plist 2>/dev/null || true
+    /usr/libexec/PlistBuddy -c "Set :CFBundleName $APP_NAME" ios/Runner/Info.plist 2>/dev/null || true
+  fi
 
   setup_ios_signing "$BUNDLE_ID" "ios/Runner.xcodeproj"
 
   setup_fvm_flutter "$APP_DIR"
   fvm flutter precache --ios
   fvm flutter pub get
+  align_ios_deployment_target
   (cd ios && pod install --repo-update)
 
   fvm flutter build ipa --release \

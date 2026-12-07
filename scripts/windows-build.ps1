@@ -75,8 +75,44 @@ function Invoke-FlutterCommand {
     -Action { & fvm @Arguments }
 }
 
+function Sync-FvmFlutterVersion {
+  param([string]$AppDir, [string]$SourceDir)
+
+  $pinnedVersion = ""
+  foreach ($candidateDir in @($AppDir, $SourceDir)) {
+    if ([string]::IsNullOrWhiteSpace($candidateDir)) { continue }
+    $fvmrcPath = Join-Path $candidateDir ".fvmrc"
+    if (Test-Path $fvmrcPath) {
+      $raw = (Get-Content -Path $fvmrcPath -Raw).Trim()
+      if ($raw.StartsWith("{")) {
+        try {
+          $obj = $raw | ConvertFrom-Json
+          if (![string]::IsNullOrWhiteSpace([string]$obj.flutter)) {
+            $pinnedVersion = ([string]$obj.flutter).Trim()
+            break
+          }
+        } catch {}
+      } elseif (![string]::IsNullOrWhiteSpace($raw)) {
+        $pinnedVersion = ($raw -split '\s+')[0]
+        break
+      }
+    }
+  }
+
+  if (![string]::IsNullOrWhiteSpace($pinnedVersion)) {
+    Write-Host "Activating FVM Flutter $pinnedVersion in $AppDir..."
+    Invoke-FlutterCommand -Arguments @('install', $pinnedVersion)
+    Invoke-FlutterCommand -Arguments @('use', $pinnedVersion, '--force', '--skip-pub-get')
+  } else {
+    Invoke-FlutterCommand -Arguments @('install')
+  }
+}
+
 function Invoke-CapacitorGradleRelease {
-  param([string]$AppDir)
+  param(
+    [string]$AppDir,
+    [string]$GradleTask = 'assembleRelease'
+  )
 
   $capacitorJavaHome = Require-Env 'POSHUB_CAPACITOR_JAVA_HOME'
   $gradleWrapper = if ($IsLinux -or $IsMacOS) { "android/gradlew" } else { "android\gradlew.bat" }
@@ -88,8 +124,44 @@ function Invoke-CapacitorGradleRelease {
   Invoke-WithJavaHome `
     -JavaHome $capacitorJavaHome `
     -EnvironmentName 'POSHUB_CAPACITOR_JAVA_HOME' `
-    -Purpose 'Capacitor Android Gradle build' `
-    -Action { & $gradlePath -p $gradleWorkDir assembleRelease }
+    -Purpose "Capacitor Android Gradle build ($GradleTask)" `
+    -Action { & $gradlePath -p $gradleWorkDir $GradleTask }
+}
+
+function Invoke-FlutterAndroidBuild {
+  param(
+    [string]$AppDir,
+    [string]$BuildFormat,
+    [string]$ArtifactDir,
+    [string]$SafeFileName,
+    [string]$VersionFull,
+    [bool]$UseDefaultName = $false
+  )
+
+  if ($BuildFormat -eq 'aab') {
+    Invoke-FlutterCommand -Arguments @('flutter', 'build', 'appbundle', '--release')
+    $aab = Join-Path $AppDir "build/app/outputs/bundle/release/app-release.aab"
+    if (!(Test-Path $aab)) {
+      $fallback = Get-ChildItem -Path (Join-Path $AppDir "build/app/outputs") -Recurse -Filter "*.aab" -ErrorAction SilentlyContinue | Select-Object -First 1
+      if ($fallback) {
+        $aab = $fallback.FullName
+      }
+    }
+    if (!(Test-Path $aab)) {
+      throw "No AAB found at $aab after flutter build appbundle"
+    }
+    $targetName = if ($UseDefaultName) { "app-release.aab" } else { "$SafeFileName-android-$VersionFull.aab" }
+    Copy-Item -Path $aab -Destination (Join-Path $ArtifactDir $targetName) -Force
+    return
+  }
+
+  Invoke-FlutterCommand -Arguments @('flutter', 'build', 'apk', '--release')
+  $apk = Join-Path $AppDir "build/app/outputs/flutter-apk/app-release.apk"
+  if (!(Test-Path $apk)) {
+    throw "No APK found at $apk after flutter build apk"
+  }
+  $targetName = if ($UseDefaultName) { "app-release.apk" } else { "$SafeFileName-android-$VersionFull.apk" }
+  Copy-Item -Path $apk -Destination (Join-Path $ArtifactDir $targetName) -Force
 }
 
 $DefaultGitCloneTimeoutSeconds = 300
@@ -686,6 +758,12 @@ $safeFileName = ConvertTo-SafeFileName $appName "pos"
 $windowsBinaryName = Get-WindowsBinaryName -PackageName $packageName -AppName $appName
 $skipAppNamePatch = Test-SkipAppNamePatch
 $platform = (Get-OptionalEnv 'POSHUB_PLATFORM' 'windows').Trim().ToLowerInvariant()
+$androidBuildFormat = (Get-OptionalEnv 'POSHUB_BUILD_FORMAT' 'apk').Trim().TrimStart('.').ToLowerInvariant()
+if ([string]::IsNullOrWhiteSpace($androidBuildFormat)) { $androidBuildFormat = 'apk' }
+if ($androidBuildFormat -eq 'appbundle' -or $androidBuildFormat -eq 'bundle') { $androidBuildFormat = 'aab' }
+if ($platform -eq 'android' -and $androidBuildFormat -ne 'apk' -and $androidBuildFormat -ne 'aab') {
+  throw "unsupported POSHUB_BUILD_FORMAT '$androidBuildFormat' (expected apk or aab)"
+}
 $windowsAppId = if ($platform -eq 'windows' -or ![string]::IsNullOrWhiteSpace($packageName)) { ConvertTo-StableAppId $packageName } else { "" }
 
 if (Test-Path $sourceDir) {
@@ -898,15 +976,28 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "npm run build failed with exit code $LASTEXITCODE" }
     npx cap sync android
     if ($LASTEXITCODE -ne 0) { throw "npx cap sync android failed with exit code $LASTEXITCODE" }
-    Invoke-CapacitorGradleRelease -AppDir $appDir
-    $apk = Get-ChildItem -Path (Join-Path $appDir "android/app/build/outputs") -Recurse -Filter "*.apk" |
-      Where-Object { $_.Name -match "release" } |
-      Select-Object -First 1
-    if (!$apk) {
-      throw "No release APK found after gradlew assembleRelease"
+    if ($androidBuildFormat -eq 'aab') {
+      Invoke-CapacitorGradleRelease -AppDir $appDir -GradleTask 'bundleRelease'
+      $aab = Get-ChildItem -Path (Join-Path $appDir "android/app/build/outputs") -Recurse -Filter "*.aab" |
+        Where-Object { $_.Name -match "release" } |
+        Select-Object -First 1
+      if (!$aab) {
+        throw "No release AAB found after gradlew bundleRelease"
+      }
+      $targetName = "$safeFileName-android-$versionFull.aab"
+      Copy-Item -Path $aab.FullName -Destination (Join-Path $artifactDir $targetName) -Force
     }
-    $targetName = "$safeFileName-android-$versionFull.apk"
-    Copy-Item -Path $apk.FullName -Destination (Join-Path $artifactDir $targetName) -Force
+    else {
+      Invoke-CapacitorGradleRelease -AppDir $appDir -GradleTask 'assembleRelease'
+      $apk = Get-ChildItem -Path (Join-Path $appDir "android/app/build/outputs") -Recurse -Filter "*.apk" |
+        Where-Object { $_.Name -match "release" } |
+        Select-Object -First 1
+      if (!$apk) {
+        throw "No release APK found after gradlew assembleRelease"
+      }
+      $targetName = "$safeFileName-android-$versionFull.apk"
+      Copy-Item -Path $apk.FullName -Destination (Join-Path $artifactDir $targetName) -Force
+    }
   }
   elseif ($appType -eq 'pos_logger') {
     if ([string]::IsNullOrWhiteSpace($packageName)) { throw 'POSHUB_PACKAGE_NAME is required for pos_logger builds' }
@@ -970,16 +1061,10 @@ try {
       Patch-WindowsMetadata -ResourcePath (Join-Path $appDir "windows/runner/Runner.rc") -AppName $appName -BinaryName $loggerBinaryName
       Patch-WindowsWindowTitle -MainCppPath (Join-Path $appDir "windows/runner/main.cpp") -AppName $appName
     }
-    Invoke-FlutterCommand -Arguments @('install')
+    Sync-FvmFlutterVersion -AppDir $appDir -SourceDir $sourceDir
     Invoke-FlutterCommand -Arguments @('flutter', 'pub', 'get')
     if ($platform -eq 'android') {
-      Invoke-FlutterCommand -Arguments @('flutter', 'build', 'apk', '--release')
-      $apk = Join-Path $appDir "build/app/outputs/flutter-apk/app-release.apk"
-      if (!(Test-Path $apk)) {
-        throw "No APK found at $apk after flutter build apk"
-      }
-      $targetName = "$safeFileName-android-$versionFull.apk"
-      Copy-Item -Path $apk -Destination (Join-Path $artifactDir $targetName) -Force
+      Invoke-FlutterAndroidBuild -AppDir $appDir -BuildFormat $androidBuildFormat -ArtifactDir $artifactDir -SafeFileName $safeFileName -VersionFull $versionFull
     }
     elseif ($platform -eq 'windows') {
       Invoke-FlutterCommand -Arguments @('flutter', 'build', 'windows', '--release')
@@ -995,19 +1080,10 @@ try {
     }
   }
   else {
-  Invoke-FlutterCommand -Arguments @('install')
+  Sync-FvmFlutterVersion -AppDir $appDir -SourceDir $sourceDir
   Invoke-FlutterCommand -Arguments @('flutter', 'pub', 'get')
   if ($platform -eq 'android') {
-    Invoke-FlutterCommand -Arguments @('flutter', 'build', 'apk', '--release')
-    $apk = Join-Path $appDir "build/app/outputs/flutter-apk/app-release.apk"
-    if (!(Test-Path $apk)) {
-      throw "No APK found at $apk after flutter build apk"
-    }
-    $targetName = "$safeFileName-android-$versionFull.apk"
-    if ($skipAppNamePatch) {
-      $targetName = "app-release.apk"
-    }
-    Copy-Item -Path $apk -Destination (Join-Path $artifactDir $targetName) -Force
+    Invoke-FlutterAndroidBuild -AppDir $appDir -BuildFormat $androidBuildFormat -ArtifactDir $artifactDir -SafeFileName $safeFileName -VersionFull $versionFull -UseDefaultName:$skipAppNamePatch
   }
   elseif ($platform -eq 'windows') {
     Invoke-FlutterCommand -Arguments @('flutter', 'build', 'windows', '--release')

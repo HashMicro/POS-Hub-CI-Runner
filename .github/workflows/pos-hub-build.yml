@@ -56,6 +56,14 @@ on:
         options:
           - pos_hub
           - app_store
+      build_format:
+        description: "Android Output Format (khusus Android: apk atau aab)"
+        required: false
+        default: "apk"
+        type: choice
+        options:
+          - apk
+          - aab
       repo_url:
         description: "Git Repository URL Aplikasi"
         required: false
@@ -152,6 +160,7 @@ jobs:
           INPUT_PLATFORM: ${{ inputs.platform }}
           INPUT_APP_TYPE: ${{ inputs.app_type }}
           INPUT_DISTRIBUTION_TARGET: ${{ inputs.distribution_target }}
+          INPUT_BUILD_FORMAT: ${{ inputs.build_format }}
           INPUT_REPO_URL: ${{ inputs.repo_url }}
           INPUT_BRANCH: ${{ inputs.branch }}
           INPUT_TARGET_VERSION: ${{ inputs.target_version }}
@@ -192,6 +201,7 @@ jobs:
           Set-EnvVar "POSHUB_PLATFORM" $(if ($env:INPUT_PLATFORM) { $env:INPUT_PLATFORM } else { "windows" })
           Set-EnvVar "POSHUB_APP_TYPE" $(if ($env:INPUT_APP_TYPE) { $env:INPUT_APP_TYPE } else { "hmx" })
           Set-EnvVar "POS_HUB_DISTRIBUTION_TARGET" $(if ($env:INPUT_DISTRIBUTION_TARGET) { $env:INPUT_DISTRIBUTION_TARGET } else { "pos_hub" })
+          Set-EnvVar "POSHUB_BUILD_FORMAT" $(if ($env:INPUT_BUILD_FORMAT) { $env:INPUT_BUILD_FORMAT } else { "apk" })
           Set-EnvVar "POSHUB_REPO_URL" $(if ($env:INPUT_REPO_URL) { $env:INPUT_REPO_URL } else { "https://git.hashmicro.com/hashmicro1/hmx/hmx-super-apps" })
           Set-EnvVar "POSHUB_BUILD_BRANCH" $(if ($env:INPUT_BRANCH) { $env:INPUT_BRANCH } else { "main" })
           Set-EnvVar "POSHUB_TARGET_VERSION" $env:INPUT_TARGET_VERSION
