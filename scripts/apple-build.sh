@@ -250,6 +250,243 @@ setup_ios_signing() {
   xcode-project use-profiles --project "$project_path"
 }
 
+ensure_export_compliance_plist() {
+  local plist_path="$1"
+  if [ -f "$plist_path" ]; then
+    /usr/libexec/PlistBuddy -c "Print :ITSAppUsesNonExemptEncryption" "$plist_path" >/dev/null 2>&1 || \
+      /usr/libexec/PlistBuddy -c "Add :ITSAppUsesNonExemptEncryption bool false" "$plist_path" 2>/dev/null || true
+  fi
+}
+
+distribute_to_external_testflight() {
+  local pub_log="$1"
+  python3 - "$pub_log" <<'PY'
+import base64, json, os, re, sys, time, urllib.error, urllib.parse, urllib.request
+from pathlib import Path
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+from cryptography.hazmat.primitives.serialization import load_pem_private_key
+
+pub_log_path = Path(sys.argv[1])
+log_text = pub_log_path.read_text(errors="ignore") if pub_log_path.is_file() else ""
+
+issuer_id = os.environ.get("APP_STORE_CONNECT_ISSUER_ID", "").strip()
+key_id = os.environ.get("APP_STORE_CONNECT_KEY_IDENTIFIER", "").strip()
+raw_key = os.environ.get("APP_STORE_CONNECT_PRIVATE_KEY", "").strip()
+
+pem_bytes = b""
+if Path("/tmp/asc_api_key.p8").is_file():
+    pem_bytes = Path("/tmp/asc_api_key.p8").read_bytes()
+else:
+    if raw_key.startswith("@file:"):
+        p = Path(os.path.expandvars(raw_key[6:])).expanduser()
+        if p.is_file():
+            raw_key = p.read_text()
+    elif raw_key.startswith("@env:"):
+        raw_key = os.environ.get(raw_key[5:], "").strip()
+    elif raw_key and not raw_key.startswith("-----BEGIN") and Path(raw_key).expanduser().is_file():
+        raw_key = Path(raw_key).expanduser().read_text()
+    if not raw_key and key_id:
+        for d in ("./private_keys", "~/private_keys", "~/.private_keys", "~/.appstoreconnect/private_keys"):
+            p = Path(d).expanduser() / f"AuthKey_{key_id}.p8"
+            if p.is_file():
+                raw_key = p.read_text()
+                break
+    if raw_key:
+        raw_key = raw_key.replace("\\n", "\n").strip()
+        if "-----BEGIN PRIVATE KEY-----" in raw_key and "\n" not in raw_key:
+            body = (
+                raw_key.replace("-----BEGIN PRIVATE KEY-----", "")
+                .replace("-----END PRIVATE KEY-----", "")
+                .replace(" ", "")
+            )
+            lines = "\n".join(body[i : i + 64] for i in range(0, len(body), 64))
+            raw_key = f"-----BEGIN PRIVATE KEY-----\n{lines}\n-----END PRIVATE KEY-----\n"
+        pem_bytes = raw_key.encode()
+
+if not issuer_id or not key_id or not pem_bytes:
+    print("Warning: App Store Connect API credentials unavailable for post-upload external TestFlight distribution; skipping.")
+    raise SystemExit(0)
+
+def b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+try:
+    priv_key = load_pem_private_key(pem_bytes, password=None)
+except Exception as exc:
+    print(f"Warning: Could not parse App Store Connect private key for external TestFlight check: {exc}")
+    raise SystemExit(0)
+
+def make_jwt() -> str:
+    now = int(time.time())
+    hdr = b64url(json.dumps({"alg": "ES256", "kid": key_id, "typ": "JWT"}, separators=(",", ":")).encode())
+    pld = b64url(json.dumps({"iss": issuer_id, "iat": now - 30, "exp": now + 900, "aud": "appstoreconnect-v1"}, separators=(",", ":")).encode())
+    signing_input = f"{hdr}.{pld}".encode("ascii")
+    der_sig = priv_key.sign(signing_input, ec.ECDSA(hashes.SHA256()))
+    r, s = decode_dss_signature(der_sig)
+    raw_sig = r.to_bytes(32, "big") + s.to_bytes(32, "big")
+    return f"{hdr}.{pld}.{b64url(raw_sig)}"
+
+token = make_jwt()
+
+def asc_api(method: str, path: str, payload=None):
+    url = path if path.startswith("https://") else f"https://api.appstoreconnect.apple.com{path}"
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+    }
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            raw = resp.read().decode("utf-8", "ignore").strip()
+            parsed = json.loads(raw) if raw else None
+            return resp.status, parsed, ""
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", "ignore").strip()
+        detail = raw[:300]
+        try:
+            err_json = json.loads(raw)
+            errs = err_json.get("errors") or []
+            if errs:
+                parts = [f"{it.get('title', '')}: {it.get('detail', '')}".strip(": ") for it in errs]
+                detail = "; ".join(p for p in parts if p) or detail
+        except Exception:
+            pass
+        return e.code, None, detail
+    except Exception as exc:
+        return 0, None, str(exc)
+
+app_id = os.environ.get("APP_STORE_APP_ID", "").strip()
+bundle_id = os.environ.get("BUNDLE_ID", "").strip()
+ver_name = os.environ.get("APP_VERSION_NAME", "").strip()
+build_num = os.environ.get("BUILD_NUMBER", "").strip()
+primary_locale = "en-US"
+
+if app_id:
+    code, resp, _ = asc_api("GET", f"/v1/apps/{urllib.parse.quote(app_id)}")
+    if code == 200 and resp and isinstance(resp.get("data"), dict):
+        primary_locale = resp["data"].get("attributes", {}).get("primaryLocale") or primary_locale
+elif bundle_id:
+    code, resp, _ = asc_api("GET", f"/v1/apps?filter[bundleId]={urllib.parse.quote(bundle_id)}&limit=1")
+    if code == 200 and resp and resp.get("data"):
+        app_id = resp["data"][0].get("id", "")
+        primary_locale = resp["data"][0].get("attributes", {}).get("primaryLocale") or primary_locale
+
+build_id = ""
+for pat in (
+    r"--\s*Build\s*--\s+Id:\s*([0-9a-fA-F-]{36})",
+    r"Creating new Beta App Review Submission:\s*build:\s*([0-9a-fA-F-]{36})",
+    r"Submit build\s*['\"]?([0-9a-fA-F-]{36})['\"]?\s*to TestFlight",
+):
+    m = re.search(pat, log_text)
+    if m:
+        build_id = m.group(1)
+        break
+
+if not build_id and app_id and build_num:
+    q = f"/v1/builds?filter[app]={urllib.parse.quote(app_id)}&filter[version]={urllib.parse.quote(build_num)}&sort=-uploadedDate&limit=5"
+    code, resp, _ = asc_api("GET", q)
+    if code == 200 and resp and resp.get("data"):
+        build_id = resp["data"][0].get("id", "")
+
+if not build_id:
+    print("Warning: Uploaded build ID could not be resolved from App Store Connect yet (still processing); skipping external TestFlight group assignment.")
+    raise SystemExit(0)
+
+code, bresp, _ = asc_api("GET", f"/v1/builds/{urllib.parse.quote(build_id)}")
+if code == 200 and bresp and isinstance(bresp.get("data"), dict):
+    battrs = bresp["data"].get("attributes") or {}
+    proc_state = str(battrs.get("processingState") or "").upper()
+    if proc_state in ("INVALID", "FAILED"):
+        print(f"Error: App Store Connect marked build {build_id} processingState={proc_state}", file=sys.stderr)
+        raise SystemExit(2)
+    if battrs.get("usesNonExemptEncryption") is None:
+        asc_api(
+            "PATCH",
+            f"/v1/builds/{urllib.parse.quote(build_id)}",
+            {"data": {"type": "builds", "id": build_id, "attributes": {"usesNonExemptEncryption": False}}},
+        )
+
+whats_new = (os.environ.get("POSHUB_RELEASE_NOTES_CUSTOM") or "").strip()
+if not whats_new:
+    if ver_name and build_num:
+        whats_new = f"Update v{ver_name} ({build_num}) - bug fixes and performance improvements."
+    else:
+        whats_new = "Bug fixes and performance improvements."
+whats_new = whats_new[:3900]
+
+lcode, lresp, _ = asc_api("GET", f"/v1/builds/{urllib.parse.quote(build_id)}/betaBuildLocalizations?limit=50")
+if lcode == 200 and lresp is not None:
+    locs = lresp.get("data") or []
+    if locs:
+        for loc in locs:
+            loc_id = loc.get("id", "")
+            existing_notes = (loc.get("attributes", {}).get("whatsNew") or "").strip()
+            if loc_id and not existing_notes:
+                asc_api(
+                    "PATCH",
+                    f"/v1/betaBuildLocalizations/{urllib.parse.quote(loc_id)}",
+                    {"data": {"type": "betaBuildLocalizations", "id": loc_id, "attributes": {"whatsNew": whats_new}}},
+                )
+    else:
+        asc_api(
+            "POST",
+            "/v1/betaBuildLocalizations",
+            {
+                "data": {
+                    "type": "betaBuildLocalizations",
+                    "attributes": {"locale": primary_locale, "whatsNew": whats_new},
+                    "relationships": {"build": {"data": {"type": "builds", "id": build_id}}},
+                }
+            },
+        )
+
+external_groups = []
+if app_id:
+    gcode, gresp, gerr = asc_api("GET", f"/v1/apps/{urllib.parse.quote(app_id)}/betaGroups?limit=200")
+    if gcode == 200 and gresp is not None:
+        all_groups = gresp.get("data") or []
+        external_groups = [g for g in all_groups if g.get("attributes", {}).get("isInternalGroup") is False]
+        if not external_groups:
+            print(f"Info: External TestFlight is not set up yet for app {app_id} (no external beta groups configured in App Store Connect). Build {build_id} is uploaded and available in Internal Testing.")
+        else:
+            for g in external_groups:
+                gid = g.get("id", "")
+                gname = g.get("attributes", {}).get("name") or gid
+                acode, _, aerr = asc_api(
+                    "POST",
+                    f"/v1/betaGroups/{urllib.parse.quote(gid)}/relationships/builds",
+                    {"data": [{"type": "builds", "id": build_id}]},
+                )
+                if 200 <= acode < 300:
+                    print(f"Assigned build {build_id} to External TestFlight group '{gname}'.")
+                else:
+                    print(f"Warning: External TestFlight group '{gname}' could not receive build {build_id} yet (HTTP {acode}: {aerr}); continuing because binary upload succeeded.")
+    else:
+        print(f"Warning: Could not query TestFlight beta groups for app {app_id} (HTTP {gcode}: {gerr}); continuing because binary upload succeeded.")
+
+rcode, rresp, _ = asc_api("GET", f"/v1/builds/{urllib.parse.quote(build_id)}/betaAppReviewSubmission")
+existing_sub = (rresp or {}).get("data") if rcode == 200 else None
+if existing_sub:
+    state = existing_sub.get("attributes", {}).get("betaReviewState", "SUBMITTED")
+    print(f"TestFlight External Beta App Review status for build {build_id}: {state}")
+elif external_groups:
+    scode, _, serr = asc_api(
+        "POST",
+        "/v1/betaAppReviewSubmissions",
+        {"data": {"type": "betaAppReviewSubmissions", "relationships": {"build": {"data": {"type": "builds", "id": build_id}}}}},
+    )
+    if 200 <= scode < 300:
+        print(f"Submitted build {build_id} to TestFlight External Beta App Review.")
+    else:
+        print(f"Warning: TestFlight External Beta App Review submission skipped/pending for build {build_id} (HTTP {scode}: {serr}); binary upload succeeded.")
+PY
+}
+
 publish_to_testflight() {
   local artifact_path="$1"
   local pub_log="/tmp/poshub_asc_publish.log"
@@ -260,11 +497,8 @@ publish_to_testflight() {
   local pub_rc=${PIPESTATUS[0]}
   set -e
 
-  if [ "$pub_rc" -eq 0 ]; then
-    return 0
-  fi
-
-  if python3 - "$pub_log" <<'PY'
+  if [ "$pub_rc" -ne 0 ]; then
+    if ! python3 - "$pub_log" <<'PY'
 import re, sys
 from pathlib import Path
 
@@ -291,17 +525,28 @@ upload_succeeded = any(
         r"Submit build .* to TestFlight beta review",
         r"Creating new Beta App Review Submission",
         r"betaAppReviewSubmissions",
+        r"v1/betaGroups",
+        r"v1/betaBuildLocalizations",
+        r"v1/buildBetaDetails",
         r"Another build in the same train is already in beta review",
     )
 )
 raise SystemExit(0 if upload_succeeded else 1)
 PY
-  then
-    echo "Warning: Binary was successfully uploaded to App Store Connect / TestFlight, but TestFlight External Beta Review submission returned an error (exit $pub_rc). Marking build as succeeded."
-    return 0
+    then
+      return "$pub_rc"
+    fi
+    echo "Warning: Binary was successfully uploaded to App Store Connect / TestFlight, while initial TestFlight External Beta Review returned a non-fatal error (exit $pub_rc). Proceeding with best-effort External TestFlight sync."
   fi
 
-  return "$pub_rc"
+  set +e
+  distribute_to_external_testflight "$pub_log"
+  local ext_rc=$?
+  set -e
+  if [ "$ext_rc" -eq 2 ]; then
+    return 1
+  fi
+  return 0
 }
 
 setup_fvm_flutter() {
@@ -732,6 +977,7 @@ PY
     /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName $APP_NAME" ios/App/App/Info.plist 2>/dev/null || true
     /usr/libexec/PlistBuddy -c "Set :CFBundleName $APP_NAME" ios/App/App/Info.plist 2>/dev/null || true
   fi
+  ensure_export_compliance_plist "ios/App/App/Info.plist"
 
   npm install
   npm run build
@@ -884,6 +1130,7 @@ PY
     /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName $APP_NAME" ios/Runner/Info.plist 2>/dev/null || true
     /usr/libexec/PlistBuddy -c "Set :CFBundleName $APP_NAME" ios/Runner/Info.plist 2>/dev/null || true
   fi
+  ensure_export_compliance_plist "ios/Runner/Info.plist"
 
   setup_ios_signing "$BUNDLE_ID" "ios/Runner.xcodeproj"
 
@@ -922,6 +1169,9 @@ if [ "$PLATFORM" = "macos" ]; then
   if [ -n "$APP_NAME" ] && [ "${POSHUB_SKIP_APP_NAME_PATCH:-false}" != "true" ]; then
     /usr/libexec/PlistBuddy -c "Set :CFBundleName $APP_NAME" macos/Runner/Info.plist || true
     /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName $APP_NAME" macos/Runner/Info.plist || true
+  fi
+  if [ "$DIST_TARGET" = "app_store" ]; then
+    ensure_export_compliance_plist "macos/Runner/Info.plist"
   fi
 
   setup_fvm_flutter "$APP_DIR"
