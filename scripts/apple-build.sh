@@ -250,6 +250,60 @@ setup_ios_signing() {
   xcode-project use-profiles --project "$project_path"
 }
 
+publish_to_testflight() {
+  local artifact_path="$1"
+  local pub_log="/tmp/poshub_asc_publish.log"
+  rm -f "$pub_log"
+
+  set +e
+  app-store-connect publish --path "$artifact_path" --testflight 2>&1 | tee "$pub_log"
+  local pub_rc=${PIPESTATUS[0]}
+  set -e
+
+  if [ "$pub_rc" -eq 0 ]; then
+    return 0
+  fi
+
+  if python3 - "$pub_log" <<'PY'
+import re, sys
+from pathlib import Path
+
+text = Path(sys.argv[1]).read_text(errors="ignore")
+
+fatal_patterns = (
+    r"Failed to upload archive",
+    r"Processing state:\s*(?:INVALID|FAILED)\b",
+    r"previousBundleVersion",
+    r"bundle version must be higher",
+    r"ASSET_DESCRIPTION\.ITMS-",
+    r"ERROR ITMS-",
+)
+if any(re.search(p, text, re.IGNORECASE) for p in fatal_patterns):
+    raise SystemExit(1)
+
+upload_succeeded = any(
+    re.search(p, text, re.IGNORECASE)
+    for p in (
+        r"Processing state:\s*VALID\b",
+        r"Processed build and beta details are",
+        r"Successfully uploaded archive",
+        r"No errors uploading",
+        r"Submit build .* to TestFlight beta review",
+        r"Creating new Beta App Review Submission",
+        r"betaAppReviewSubmissions",
+        r"Another build in the same train is already in beta review",
+    )
+)
+raise SystemExit(0 if upload_succeeded else 1)
+PY
+  then
+    echo "Warning: Binary was successfully uploaded to App Store Connect / TestFlight, but TestFlight External Beta Review submission returned an error (exit $pub_rc). Marking build as succeeded."
+    return 0
+  fi
+
+  return "$pub_rc"
+}
+
 setup_fvm_flutter() {
   local app_dir="$1"
   local fvm_root=""
@@ -705,7 +759,7 @@ PY
     echo "Error: No .ipa found after xcode-project build-ipa" >&2
     exit 1
   fi
-  app-store-connect publish --path "$IPA_FILE" --testflight
+  publish_to_testflight "$IPA_FILE"
   exit 0
 fi
 
@@ -801,7 +855,7 @@ PY
     echo "Error: No .ipa found after flutter build ipa" >&2
     exit 1
   fi
-  app-store-connect publish --path "$IPA_FILE" --testflight
+  publish_to_testflight "$IPA_FILE"
   exit 0
 fi
 
@@ -935,7 +989,7 @@ if [ "$PLATFORM" = "macos" ]; then
     fi
     xcrun productsign --sign "$INSTALLER_CERT_NAME" "$UNSIGNED_PKG" "$SIGNED_PKG"
     rm -f "$UNSIGNED_PKG"
-    app-store-connect publish --path "$SIGNED_PKG" --testflight
+    publish_to_testflight "$SIGNED_PKG"
     exit 0
   fi
 
