@@ -763,6 +763,54 @@ PY
   exit 0
 fi
 
+if [ "$APP_TYPE" = "hmx" ] && [ -n "${POSHUB_SSO_CLIENT_ID:-}" ] && [ -f "lib/main.dart" ]; then
+  python3 - "$POSHUB_SSO_CLIENT_ID" <<'PY'
+import json, re, sys
+from pathlib import Path
+
+sso_id = sys.argv[1].strip()
+main_path = Path("lib/main.dart")
+if sso_id and main_path.is_file():
+    src = main_path.read_text()
+    idx = src.find("CoreConfig(")
+    if idx >= 0:
+        pos = src.find("(", idx)
+        depth, quote, esc, end = 0, "", False, -1
+        for i in range(pos, len(src)):
+            ch = src[i]
+            if quote:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == quote:
+                    quote = ""
+                continue
+            if ch in ("'", '"'):
+                quote = ch
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    end = i + 1
+                    break
+        if end > pos:
+            block = src[idx:end]
+            pat = re.compile(r"(\bssoClientId\s*:\s*)(?:'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\")")
+            if pat.search(block):
+                block = pat.sub(lambda m: m.group(1) + json.dumps(sso_id), block)
+            else:
+                inner = block[:-1].rstrip()
+                if not inner.endswith((",", "(")):
+                    inner += ","
+                block = f"{inner}\n  ssoClientId: {json.dumps(sso_id)},\n)"
+            updated = src[:idx] + block + src[end:]
+            if updated != src:
+                main_path.write_text(updated)
+PY
+fi
+
 # ---------------------------------------------------------------------------
 # HMX POS & POS Logger (Flutter) - iOS Flow
 # ---------------------------------------------------------------------------
