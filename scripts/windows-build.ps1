@@ -461,9 +461,6 @@ function New-CoreConfigBlock {
   $lines.Add("  posHubToken: $(ConvertTo-DartString (Get-OptionalEnv 'POSHUB_TOKEN')),")
   $lines.Add("  posHubClientName: $(ConvertTo-DartString (Get-OptionalEnv 'POSHUB_CLIENT_NAME')),")
   $lines.Add("  posHubClientId: $(ConvertTo-DartString (Get-OptionalEnv 'POSHUB_CLIENT_ID')),")
-  if (![string]::IsNullOrWhiteSpace((Get-OptionalEnv 'POSHUB_SSO_CLIENT_ID'))) {
-    $lines.Add("  ssoClientId: $(ConvertTo-DartString (Get-OptionalEnv 'POSHUB_SSO_CLIENT_ID')),")
-  }
   $primary = Get-OptionalEnv 'POSHUB_PRIMARY_COLOR'
   $secondary = Get-OptionalEnv 'POSHUB_SECONDARY_COLOR'
   if (![string]::IsNullOrWhiteSpace($primary) -or ![string]::IsNullOrWhiteSpace($secondary)) {
